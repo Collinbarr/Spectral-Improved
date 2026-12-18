@@ -1529,18 +1529,32 @@ local function columnsOf(page: Frame): { Left: Frame, Right: Frame }
 	return columns
 end
 
-local function addGroupbox(window: any, page: Frame, name: string, side: ("left" | "right")?): Groupbox
+local function addGroupbox(window: any, page: Frame, name: string, side: ("left" | "right" | "wide")?): Groupbox
 	local columns = columnsOf(page)
+	local wide = side == "wide"
 	local column = if side == "right" then columns.Right else columns.Left
 
-	-- sized by hand instead of AutomaticSize so the height can tween when it collapses
+	-- sized by hand instead of AutomaticSize so the height can tween when it collapses. a wide one
+	-- spans the page above both columns (the columns scroll and clip, so it can't sit in one)
 	local frame = create("Frame", {
 		Name = name,
 		Size = UDim2.new(1, 0, 0, GROUPBOX_HEADER_HEIGHT),
 		BackgroundTransparency = 1,
 		LayoutOrder = #column:GetChildren(),
-		Parent = column,
+		Parent = if wide then page else column,
 	})
+	if wide then
+		-- the columns start below it, and move with it as it grows, shrinks and collapses
+		local function makeRoom()
+			local top = frame.AbsoluteSize.Y + GROUPBOX_GAP
+			columns.Left.Position = UDim2.new(0, 0, 0, top)
+			columns.Left.Size = UDim2.new(0.5, -COLUMN_GAP / 2, 1, -top)
+			columns.Right.Position = UDim2.new(0.5, COLUMN_GAP / 2, 0, top)
+			columns.Right.Size = UDim2.new(0.5, -COLUMN_GAP / 2, 1, -top)
+		end
+		window:_track(frame:GetPropertyChangedSignal("AbsoluteSize"):Connect(makeRoom))
+		makeRoom()
+	end
 	-- same raised treatment as the tab containers: soft shadow below, highlight on the top edge
 	create("Frame", {
 		Name = "Shadow",
@@ -1689,13 +1703,15 @@ local function addGroupbox(window: any, page: Frame, name: string, side: ("left"
 	return groupbox
 end
 
-function Tab.AddGroupbox(self: Tab, name: string, side: ("left" | "right")?): Groupbox
+function Tab.AddGroupbox(self: Tab, name: string, side: ("left" | "right" | "wide")?): Groupbox
 	local groupbox = addGroupbox(self.Window, self.Page, name, side)
 	groupbox._path = `{self.Name}/{name}`
 	return groupbox
 end
 
-function SubTab.AddGroupbox(self: SubTab, name: string, side: ("left" | "right")?): Groupbox
+-- side: "left" (the default), "right", or "wide": across the top of the page, over both columns
+-- (one per page)
+function SubTab.AddGroupbox(self: SubTab, name: string, side: ("left" | "right" | "wide")?): Groupbox
 	local groupbox = addGroupbox(self.Tab.Window, self.Page, name, side)
 	groupbox._path = `{self.Tab.Name}/{self.Name}/{name}`
 	return groupbox
