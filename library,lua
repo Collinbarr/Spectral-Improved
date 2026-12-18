@@ -216,10 +216,6 @@ local SIDE_PANEL_WIDTH = 280
 local SIDE_PANEL_GAP = 8
 local SIDE_PANEL_TWEEN = TweenInfo.new(0.32, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 local SIDE_PANEL_CLOSE_TWEEN = TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
--- the window pops in from a little smaller, and shrinks a touch as it hides
-local WINDOW_HIDDEN_SCALE = 0.94
-local WINDOW_SHOW_TWEEN = TweenInfo.new(0.28, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
-local WINDOW_HIDE_TWEEN = TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
 
 local KEY_BOX_MIN_WIDTH = 30
 local KEY_BOX_PADDING = 6
@@ -590,6 +586,31 @@ local Library = {}
 Library.__index = Library
 Library.Services = Services
 
+-- where a groupbox's controls are filed in configs: tab/subtab/groupbox, or the owning control's
+-- path for a settings panel or child toggles
+local function pathOf(box: any): string
+	return rawget(box, "_path") or box.Name
+end
+
+-- files a control under a unique path so configs can save and restore it. a path that's already
+-- taken gets " #2", " #3" added. controls in a groupbox marked _noSave are left out
+local function registerControl(window: any, box: any, kind: string, object: any, text: string, path: string?)
+	local full = path or `{pathOf(box)}/{text}`
+	object._noSave = rawget(box, "_noSave") == true
+	if object._noSave then
+		object._path = full
+		return
+	end
+	local unique, number = full, 1
+	while window._controlPaths[unique] do
+		number += 1
+		unique = `{full} #{number}`
+	end
+	object._path = unique
+	window._controlPaths[unique] = true
+	table.insert(window._controls, { Path = unique, Kind = kind, Object = object })
+end
+
 local Tab = {}
 Tab.__index = Tab
 
@@ -646,6 +667,8 @@ Textbox.__index = Textbox
 export type TextboxOptions = {
 	Default: string?,
 	Placeholder: string?,
+	-- false keeps the field out of configs
+	Save: boolean?,
 }
 
 export type Textbox = typeof(setmetatable({} :: {
@@ -774,12 +797,15 @@ export type Library = typeof(setmetatable({} :: {
 	_accentPicker: any,
 	_extraInfo: Frame,
 	_keybindListMode: string,
-	-- scales the whole window for the show / hide animation
-	_scale: UIScale,
-	_shown: boolean,
 	-- run by Destroy, so scripts built on the library (esp, aim) clean up with the window
 	_cleanups: { () -> () },
+	-- every saveable control, in the order it was made, for configs
+	_controls: { Control },
+	_controlPaths: { [string]: boolean },
 }, Library))
+
+-- one saveable control: its unique path (tab/subtab/groupbox/text) and what kind it is
+export type Control = { Path: string, Kind: string, Object: any }
 
 export type WindowOptions = {
 	Title: string?,
@@ -898,6 +924,8 @@ function Library.new(options: WindowOptions?): Library
 	})
 
 	local self = setmetatable({
+		_controls = {},
+		_controlPaths = {},
 		ScreenGui = screenGui,
 		Main = main,
 		Topbar = topbar,
@@ -922,8 +950,6 @@ function Library.new(options: WindowOptions?): Library
 		_watermarkInfo = {},
 		_themePickers = {},
 		_keybindListMode = "all",
-		_scale = create("UIScale", { Scale = WINDOW_HIDDEN_SCALE, Parent = main }),
-		_shown = true,
 		_cleanups = {},
 		_accentPicker = nil,
 		_extraInfo = nil :: any,
@@ -974,31 +1000,15 @@ function Library.new(options: WindowOptions?): Library
 	end)
 	screenGui.Parent = guiParent()
 	genv.UILibraryWindow = self
-	-- pop in
-	tween(self._scale, WINDOW_SHOW_TWEEN, { Scale = 1 })
 	return self
 end
 
--- shows or hides the window with a short scale animation. hiding waits for the shrink to finish
--- before the window disappears; showing again partway through picks up from where it is
+-- shows or hides the window, instantly. open popups close with it
 function Library.SetVisible(self: Library, visible: boolean)
-	if self._shown == visible then
-		return
+	if not visible then
+		self:_closePopups(0)
 	end
-	self._shown = visible
-	self:_closePopups(0)
-	if visible then
-		self.Main.Visible = true
-		tween(self._scale, WINDOW_SHOW_TWEEN, { Scale = 1 })
-		return
-	end
-	local shrink = TweenService:Create(self._scale, WINDOW_HIDE_TWEEN, { Scale = WINDOW_HIDDEN_SCALE })
-	shrink.Completed:Connect(function(state: Enum.PlaybackState)
-		if state == Enum.PlaybackState.Completed and not self._shown then
-			self.Main.Visible = false
-		end
-	end)
-	shrink:Play()
+	self.Main.Visible = visible
 end
 
 -- runs `cleanup` when the window is destroyed (a re-run of the script replaces the window, so
@@ -1257,6 +1267,27 @@ function Library.ExportTheme(self: Library): string
 	return Services.HttpService:JSONEncode({ Accent = self.Accent:ToHex(), Colors = colors })
 end
 
+-- recolours the theme from hex strings (with or without #); unknown keys and bad hex are skipped
+function Library._applyTheme(self: Library, accent: any, colors: any)
+	if type(colors) == "table" then
+		for key, hex in colors do
+			local valid, color = pcall(Color3.fromHex, hex)
+			if valid and typeof(THEME[key]) == "Color3" then
+				self:SetThemeColor(key, color)
+			end
+		end
+	end
+	if type(accent) == "string" then
+		local valid, color = pcall(Color3.fromHex, accent)
+		if valid then
+			self:SetAccent(color)
+			if self._accentPicker then
+				self._accentPicker:Set(color, nil, true)
+			end
+		end
+	end
+end
+
 -- applies a theme made by ExportTheme; returns false if the text isn't one
 function Library.ImportTheme(self: Library, text: string): boolean
 	local ok, data = pcall(function()
@@ -1265,21 +1296,7 @@ function Library.ImportTheme(self: Library, text: string): boolean
 	if not ok or type(data) ~= "table" or type(data.Colors) ~= "table" then
 		return false
 	end
-	for key, hex in data.Colors do
-		local valid, color = pcall(Color3.fromHex, hex)
-		if valid and typeof(THEME[key]) == "Color3" then
-			self:SetThemeColor(key, color)
-		end
-	end
-	if type(data.Accent) == "string" then
-		local valid, color = pcall(Color3.fromHex, data.Accent)
-		if valid then
-			self:SetAccent(color)
-			if self._accentPicker then
-				self._accentPicker:Set(color, nil, true)
-			end
-		end
-	end
+	self:_applyTheme(data.Accent, data.Colors)
 	return true
 end
 
@@ -1343,6 +1360,7 @@ local THEME_GROUPS = {
 
 function Library._buildTheming(self: Library, theming: any)
 	local presets = theming:AddGroupbox("theme", "left")
+	presets._noSave = true
 	self._accentPicker = presets:AddColorPicker("accent", { Default = self.Accent }, function(color)
 		self:SetAccent(color)
 	end)
@@ -1385,6 +1403,7 @@ function Library._buildTheming(self: Library, theming: any)
 
 	for _, group in THEME_GROUPS do
 		local box = theming:AddGroupbox(group[1], group[2])
+		box._noSave = true
 		for _, entry in group[3] do
 			local key = entry[1]
 			-- dragging a picker fires every frame; the recolour runs at most once a frame
@@ -1671,11 +1690,15 @@ local function addGroupbox(window: any, page: Frame, name: string, side: ("left"
 end
 
 function Tab.AddGroupbox(self: Tab, name: string, side: ("left" | "right")?): Groupbox
-	return addGroupbox(self.Window, self.Page, name, side)
+	local groupbox = addGroupbox(self.Window, self.Page, name, side)
+	groupbox._path = `{self.Name}/{name}`
+	return groupbox
 end
 
 function SubTab.AddGroupbox(self: SubTab, name: string, side: ("left" | "right")?): Groupbox
-	return addGroupbox(self.Tab.Window, self.Page, name, side)
+	local groupbox = addGroupbox(self.Tab.Window, self.Page, name, side)
+	groupbox._path = `{self.Tab.Name}/{self.Name}/{name}`
+	return groupbox
 end
 
 -- collapsing folds the + into a - and rolls the panel up to just its header
@@ -1807,6 +1830,7 @@ function Groupbox.AddToggle(self: Groupbox, text: string, default: boolean?, cal
 	end))
 
 	toggle:Set(default == true, true)
+	registerControl(window, self, "toggle", toggle, text)
 	return toggle
 end
 
@@ -1950,6 +1974,7 @@ function Groupbox.AddSlider(self: Groupbox, text: string, options: SliderOptions
 	end))
 
 	slider:Set(options.Default or options.Min, true)
+	registerControl(window, self, "slider", slider, text)
 	return slider
 end
 
@@ -2000,6 +2025,8 @@ function Toggle.AddSettings(self: Toggle): Groupbox
 		_iconBar = nil :: any,
 		_contentHeight = 0,
 		_order = 0,
+		_path = (self :: any)._path,
+		_noSave = (self :: any)._noSave,
 	}, Groupbox)
 
 	local function setGear(active: boolean)
@@ -2317,6 +2344,9 @@ function Groupbox.AddTextbox(self: Groupbox, text: string, options: TextboxOptio
 	window:_track(input.FocusLost:Connect(function()
 		textbox:Set(expandEmoji(input.Text))
 	end))
+	if not (options and options.Save == false) then
+		registerControl(window, self, "textbox", textbox, text)
+	end
 	return textbox
 end
 
@@ -2383,6 +2413,8 @@ function Toggle.AddChild(self: Toggle, text: string, default: boolean?, callback
 			_iconBar = nil :: any,
 			_contentHeight = 0,
 			_order = 0,
+			_path = (self :: any)._path,
+			_noSave = (self :: any)._noSave,
 		}, Groupbox)
 		self.Window:_track(inner:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
 			if self.Value then
@@ -2841,7 +2873,9 @@ function Groupbox.AddColorPicker(self: Groupbox, text: string, options: ColorPic
 		Interactable = false,
 		Parent = row,
 	})
-	return attachColorPicker(self.Window, row, text, options, callback, 0, SWATCH_WIDTH)
+	local picker = attachColorPicker(self.Window, row, text, options, callback, 0, SWATCH_WIDTH)
+	registerControl(self.Window, self, "color", picker, text)
+	return picker
 end
 
 -- reserves `width` pixels on a toggle row, right to left from the checkbox, and returns the
@@ -2862,9 +2896,11 @@ function Toggle.AddColorPicker(self: Toggle, options: ColorPickerOptions?, callb
 	end
 	self._swatches += 1
 	local inset = self:_claim(TOGGLE_SWATCH_WIDTH)
-	return attachColorPicker(self.Window, self.Row, `{self.Text} {self._swatches}`, options, callback, inset, TOGGLE_SWATCH_WIDTH, function(over)
+	local picker = attachColorPicker(self.Window, self.Row, `{self.Text} {self._swatches}`, options, callback, inset, TOGGLE_SWATCH_WIDTH, function(over)
 		self._overGear = over
 	end)
+	registerControl(self.Window, { _path = (self :: any)._path, _noSave = (self :: any)._noSave }, "color", picker, `color {self._swatches}`, `{(self :: any)._path}/color {self._swatches}`)
+	return picker
 end
 
 function ColorPicker.Set(self: ColorPicker, color: Color3, transparency: number?, instant: boolean?)
@@ -3217,6 +3253,7 @@ function Groupbox.AddDropdown(self: Groupbox, text: string, options: DropdownOpt
 	else
 		dropdown:Set(options.Default or options.Values[1], true)
 	end
+	registerControl(window, self, "dropdown", dropdown, text)
 	return dropdown
 end
 
@@ -3290,6 +3327,194 @@ function Dropdown.Toggle(self: Dropdown, value: string)
 	self:Set(chosen)
 end
 
+
+-- a sunken, scrolling list of names to pick one from: the configs list. rows light up on hover
+-- like dropdown options, and the picked one stays lit
+local List = {}
+List.__index = List
+
+export type ListOptions = {
+	Values: { string }?,
+	-- the list's height in pixels
+	Height: number?,
+	-- shown while the list is empty
+	Empty: string?,
+}
+
+export type List = typeof(setmetatable({} :: {
+	Values: { string },
+	Selected: string?,
+	Callback: ((string?) -> ())?,
+	Frame: Frame,
+	_window: any,
+	_scroller: ScrollingFrame,
+	_empty: TextLabel,
+	_rows: { [string]: { Row: Frame, Label: TextLabel } },
+}, List))
+
+function Groupbox.AddList(self: Groupbox, options: ListOptions?, callback: ((string?) -> ())?): List
+	local window = self.Window
+	local height = options and options.Height or 160
+	local frame = create("Frame", {
+		Name = "List",
+		Size = UDim2.new(1, 0, 0, height),
+		BackgroundTransparency = 1,
+		LayoutOrder = self:_nextOrder(),
+		Parent = self.Content,
+	})
+	-- the same sunken well as a text field: inner shadow on top, a faint highlight at the bottom
+	local box = create("Frame", {
+		Name = "Box",
+		Size = UDim2.new(1, CHECKBOX_NUDGE, 1, 0),
+		BackgroundColor3 = THEME.CheckboxWell,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		Parent = frame,
+	})
+	create("Frame", {
+		Name = "InnerShadow",
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = THEME.RaisedShadow,
+		BackgroundTransparency = THEME.RaisedShadowTransparency,
+		BorderSizePixel = 0,
+		Interactable = false,
+		ZIndex = 3,
+		Parent = box,
+	})
+	create("Frame", {
+		Name = "BottomHighlight",
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = THEME.RaisedHighlight,
+		BackgroundTransparency = 0.94,
+		BorderSizePixel = 0,
+		Interactable = false,
+		ZIndex = 3,
+		Parent = box,
+	})
+	local scroller = create("ScrollingFrame", {
+		Name = "Rows",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollBarThickness = 2,
+		ScrollBarImageColor3 = THEME.GroupboxIcon,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		VerticalScrollBarInset = Enum.ScrollBarInset.None,
+		ElasticBehavior = Enum.ElasticBehavior.Never,
+		ZIndex = 2,
+		Parent = box,
+	})
+	create("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Parent = scroller })
+	local empty = create("TextLabel", {
+		Name = "Empty",
+		Size = UDim2.new(1, 0, 0, DROPDOWN_OPTION_HEIGHT),
+		Position = UDim2.fromOffset(DROPDOWN_TEXT_INSET, 0),
+		BackgroundTransparency = 1,
+		FontFace = TAB_FONT,
+		Text = options and options.Empty or "empty",
+		TextColor3 = THEME.TextboxPlaceholder,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Interactable = false,
+		ZIndex = 3,
+		Parent = box,
+	})
+
+	local list = setmetatable({
+		Values = {},
+		Selected = nil,
+		Callback = callback,
+		Frame = frame,
+		_window = window,
+		_scroller = scroller,
+		_empty = empty,
+		_rows = {},
+	}, List)
+	list:SetValues(options and options.Values or {})
+	return list
+end
+
+local function paintListRow(row: { Row: Frame, Label: TextLabel }, selected: boolean, hovered: boolean)
+	tween(row.Label, HOVER_TWEEN, {
+		TextColor3 = if selected then THEME.OptionSelected elseif hovered then THEME.OptionHover else THEME.OptionIdle,
+	})
+	tween(row.Row, HOVER_TWEEN, { BackgroundTransparency = if selected then 0.93 elseif hovered then 0.96 else 1 })
+end
+
+-- replaces the rows. the picked value stays picked if it's still there
+function List.SetValues(self: List, values: { string })
+	for _, row in self._rows do
+		row.Row:Destroy()
+	end
+	self._rows = {}
+	self.Values = table.clone(values)
+	local window = self._window
+	for index, value in self.Values do
+		local row = create("Frame", {
+			Name = value,
+			Size = UDim2.new(1, 0, 0, DROPDOWN_OPTION_HEIGHT),
+			BackgroundColor3 = THEME.RaisedHighlight,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			LayoutOrder = index,
+			ZIndex = 2,
+			Parent = self._scroller,
+		})
+		local label = create("TextLabel", {
+			Name = "Label",
+			Position = UDim2.fromOffset(DROPDOWN_TEXT_INSET, 0),
+			Size = UDim2.new(1, -DROPDOWN_TEXT_INSET * 2, 1, 0),
+			BackgroundTransparency = 1,
+			FontFace = TAB_FONT,
+			Text = value,
+			TextColor3 = THEME.OptionIdle,
+			TextSize = 12,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			Interactable = false,
+			ZIndex = 3,
+			Parent = row,
+		})
+		local entry = { Row = row, Label = label }
+		self._rows[value] = entry
+		row.MouseEnter:Connect(function()
+			paintListRow(entry, self.Selected == value, true)
+		end)
+		row.MouseLeave:Connect(function()
+			paintListRow(entry, self.Selected == value, false)
+		end)
+		row.InputBegan:Connect(function(input: InputObject)
+			if isClick(input) and not window:_blocked(row) then
+				self:Select(value)
+			end
+		end)
+	end
+	self._empty.Visible = #self.Values == 0
+	if self.Selected and not self._rows[self.Selected] then
+		self.Selected = nil
+	end
+	for value, entry in self._rows do
+		paintListRow(entry, value == self.Selected, false)
+	end
+end
+
+-- picks a value (nil for none). the callback runs unless silent
+function List.Select(self: List, value: string?, silent: boolean?)
+	if value ~= nil and not self._rows[value] then
+		value = nil
+	end
+	self.Selected = value
+	for name, entry in self._rows do
+		paintListRow(entry, name == value, false)
+	end
+	if not silent and self.Callback then
+		task.spawn(self.Callback, value)
+	end
+end
 
 local Keybind = {}
 Keybind.__index = Keybind
@@ -3385,6 +3610,7 @@ function Groupbox.AddKeybind(self: Groupbox, text: string, options: KeybindOptio
 	fit()
 	table.insert(window._keybinds, keybind)
 	window:_refreshKeybinds()
+	registerControl(window, self, "keybind", keybind, text)
 	return keybind
 end
 
@@ -3809,6 +4035,7 @@ local function attachSettings(window: any, gear: ImageLabel, title: string, plac
 		_iconBar = nil :: any,
 		_contentHeight = 0,
 		_order = 0,
+		_path = `panel/{title}`,
 	}, Groupbox)
 	local over = false
 	local function setGear(active: boolean)
@@ -4308,6 +4535,352 @@ Library.Util = {
 	WindowSize = WINDOW_SIZE,
 	AttachSettings = attachSettings,
 }
+
+--------------------------------------------------------------------------------
+-- configs: every saved control's value and the whole theme, written as a .spectral file (plain
+-- json, laid out by hand so it reads and diffs well). controls are matched by path, so a config
+-- still loads after controls are added or removed; anything it doesn't know is skipped
+--------------------------------------------------------------------------------
+
+local CONFIG_EXTENSION = ".spectral"
+local CONFIG_FORMAT = 1
+
+-- json for one value, indented to depth. objects list their keys in `order` when given, else sorted
+local function encodeJson(value: any, depth: number, order: { string }?): string
+	local kind = type(value)
+	if kind == "boolean" then
+		return tostring(value)
+	elseif kind == "number" then
+		if value == math.floor(value) and math.abs(value) < 1e15 then
+			return string.format("%d", value)
+		end
+		local text = string.format("%.4f", value):gsub("0+$", "")
+		return text
+	elseif kind == "string" then
+		return Services.HttpService:JSONEncode(value)
+	elseif kind ~= "table" then
+		return "null"
+	end
+	-- lists (a multi-pick dropdown's values) stay on one line
+	if #value > 0 or next(value) == nil then
+		local items = {}
+		for _, item in value do
+			table.insert(items, encodeJson(item, depth + 1))
+		end
+		return `[{table.concat(items, ", ")}]`
+	end
+	local keys = order and table.clone(order) or {}
+	if not order then
+		for key in value do
+			table.insert(keys, key)
+		end
+		table.sort(keys)
+	end
+	local pad = string.rep("  ", depth + 1)
+	local lines = {}
+	for _, key in keys do
+		if value[key] ~= nil then
+			table.insert(lines, `{pad}{Services.HttpService:JSONEncode(key)}: {encodeJson(value[key], depth + 1)}`)
+		end
+	end
+	return `\{\n{table.concat(lines, ",\n")}\n{string.rep("  ", depth)}\}`
+end
+
+-- a colour and its see-through amount as #rrggbb, or #rrggbbaa when not fully solid (aa = opacity)
+local function colorToText(color: Color3, transparency: number): string
+	local hex = `#{color:ToHex():lower()}`
+	if transparency > 0 then
+		hex ..= string.format("%02x", math.round((1 - transparency) * 255))
+	end
+	return hex
+end
+
+local function textToColor(text: string): (Color3?, number)
+	local rgb, alpha = text:match("^#(%x%x%x%x%x%x)(%x?%x?)$")
+	if not rgb then
+		return nil, 0
+	end
+	local transparency = if alpha ~= "" then 1 - (tonumber(alpha, 16) :: number) / 255 else 0
+	return Color3.fromHex(rgb), transparency
+end
+
+-- a keybind as key:mode, e.g. MouseButton2:hold or none:toggle
+local function keyFromName(name: string): EnumItem?
+	for _, enum in { Enum.KeyCode, Enum.UserInputType } :: { any } do
+		local found, item = pcall(function()
+			return enum[name]
+		end)
+		if found and item then
+			return item
+		end
+	end
+	return nil
+end
+
+local function controlValue(control: Control): any
+	local object = control.Object
+	local kind = control.Kind
+	if kind == "dropdown" then
+		return if object.Multi then object:GetSelected() else object.Value
+	elseif kind == "color" then
+		return colorToText(object.Value, object.Transparency)
+	elseif kind == "keybind" then
+		return `{if object.Key then object.Key.Name else "none"}:{object.Mode}`
+	end
+	return object.Value
+end
+
+local function applyControl(control: Control, value: any)
+	local object = control.Object
+	local kind = control.Kind
+	if kind == "toggle" then
+		if type(value) == "boolean" then
+			object:Set(value)
+		end
+	elseif kind == "slider" then
+		if type(value) == "number" then
+			object:Set(value)
+		end
+	elseif kind == "textbox" then
+		if type(value) == "string" then
+			object:Set(value)
+		end
+	elseif kind == "dropdown" then
+		if object.Multi and type(value) == "table" then
+			object:Set(value)
+		elseif not object.Multi and type(value) == "string" then
+			object:Set(value)
+		end
+	elseif kind == "color" then
+		if type(value) == "string" then
+			local color, transparency = textToColor(value)
+			if color then
+				object:Set(color, transparency)
+			end
+		end
+	elseif kind == "keybind" then
+		if type(value) == "string" then
+			local name, mode = value:match("^(.-):(%a+)$")
+			if name then
+				if mode == "hold" or mode == "toggle" or mode == "always" then
+					object.Mode = mode
+				end
+				object:SetKey(if name == "none" then nil else keyFromName(name))
+			end
+		end
+	end
+end
+
+-- the window's current state as .spectral text
+function Library.ExportConfig(self: Library, name: string): string
+	local colors = {}
+	for key, value in THEME do
+		if typeof(value) == "Color3" then
+			colors[key] = `#{value:ToHex():lower()}`
+		end
+	end
+	local values = {}
+	for _, control in self._controls do
+		values[control.Path] = controlValue(control)
+	end
+	local document = {
+		spectral = CONFIG_FORMAT,
+		name = name,
+		saved = os.date("%Y-%m-%d %H:%M"),
+		theme = { accent = `#{self.Accent:ToHex():lower()}`, colors = colors },
+		values = values,
+	}
+	return encodeJson(document, 0, { "spectral", "name", "saved", "theme", "values" }) .. "\n"
+end
+
+-- loads .spectral text: theme first, then every control it has a value for. false and a reason
+-- if the text isn't a config
+function Library.ImportConfig(self: Library, text: string): (boolean, string?)
+	local ok, data = pcall(function()
+		return Services.HttpService:JSONDecode(text)
+	end)
+	if not ok or type(data) ~= "table" or data.spectral == nil then
+		return false, "not a spectral config"
+	end
+	if type(data.theme) == "table" then
+		self:_applyTheme(data.theme.accent, data.theme.colors)
+	end
+	if type(data.values) == "table" then
+		for _, control in self._controls do
+			local value = data.values[control.Path]
+			if value ~= nil then
+				applyControl(control, value)
+			end
+		end
+	end
+	return true, nil
+end
+
+export type ConfigOptions = {
+	-- where the .spectral files go, inside the executor's workspace
+	Folder: string?,
+}
+
+-- the configs page: the saved configs listed on the left; a name field and create, save, load,
+-- refresh and delete on the right. page is a tab or subtab
+function Library.BuildConfigs(self: Library, page: any, options: ConfigOptions?)
+	local folder = options and options.Folder or "Spectral/configs"
+	local files = {
+		write = writefile,
+		read = readfile,
+		list = listfiles,
+		isFolder = isfolder,
+		makeFolder = makefolder,
+		delete = delfile,
+		isFile = isfile,
+	}
+	local canSave = files.write and files.read and files.list and files.isFolder and files.makeFolder and files.delete and files.isFile
+
+	local function notify(text: string)
+		self:Notify({ Title = "configs", Text = text, Duration = 3 })
+	end
+	local function ensureFolder()
+		local built = ""
+		for part in folder:gmatch("[^/]+") do
+			built = if built == "" then part else `{built}/{part}`
+			if not files.isFolder(built) then
+				files.makeFolder(built)
+			end
+		end
+	end
+	local function fileOf(name: string): string
+		return `{folder}/{name}{CONFIG_EXTENSION}`
+	end
+	local function savedNames(): { string }
+		local names = {}
+		if not canSave then
+			return names
+		end
+		ensureFolder()
+		for _, path in files.list(folder) do
+			local name = tostring(path):match("([^/\\]+)%.spectral$")
+			if name then
+				table.insert(names, name)
+			end
+		end
+		table.sort(names, function(a, b)
+			return a:lower() < b:lower()
+		end)
+		return names
+	end
+
+	local listBox = page:AddGroupbox("configs", "left")
+	listBox._noSave = true
+	local actions = page:AddGroupbox("config", "right")
+	actions._noSave = true
+
+	local nameBox: any
+	local list = listBox:AddList({ Height = 240, Empty = "no configs yet" }, function(name: string?)
+		if name then
+			nameBox:Set(name)
+		end
+	end)
+	nameBox = actions:AddTextbox("config name", { Placeholder = "name your config", Save = false })
+
+	-- the typed name, cut down to characters every file system takes
+	local function chosenName(): string?
+		local typed = (nameBox.Value or ""):gsub("[^%w%s%-_]", ""):match("^%s*(.-)%s*$")
+		if typed and typed ~= "" then
+			return typed:sub(1, 48)
+		end
+		return list.Selected
+	end
+	local function refresh()
+		list:SetValues(savedNames())
+	end
+	local function ready(): string?
+		if not canSave then
+			notify("this executor can't save files")
+			return nil
+		end
+		local name = chosenName()
+		if not name then
+			notify("type a name or pick a config")
+		end
+		return name
+	end
+	local function write(name: string)
+		ensureFolder()
+		files.write(fileOf(name), self:ExportConfig(name))
+		refresh()
+		list:Select(name, true)
+	end
+
+	actions:AddButtons({
+		{
+			Text = "create",
+			Callback = function()
+				local name = ready()
+				if not name then
+					return
+				end
+				if files.isFile(fileOf(name)) then
+					notify(`{name} already exists, use save`)
+					return
+				end
+				write(name)
+				notify(`created {name}`)
+			end,
+		},
+		{
+			Text = "save",
+			Callback = function()
+				local name = ready()
+				if name then
+					write(name)
+					notify(`saved {name}`)
+				end
+			end,
+		},
+		{
+			Text = "load",
+			Callback = function()
+				local name = ready()
+				if not name then
+					return
+				end
+				if not files.isFile(fileOf(name)) then
+					notify(`{name} doesn't exist`)
+					return
+				end
+				local loaded, problem = self:ImportConfig(files.read(fileOf(name)))
+				notify(if loaded then `loaded {name}` else `{name}: {problem}`)
+			end,
+		},
+	})
+	actions:AddButtons({
+		{
+			Text = "refresh",
+			Callback = function()
+				refresh()
+			end,
+		},
+		{
+			Text = "delete",
+			Callback = function()
+				local name = ready()
+				if not name then
+					return
+				end
+				if not files.isFile(fileOf(name)) then
+					notify(`{name} doesn't exist`)
+					return
+				end
+				files.delete(fileOf(name))
+				nameBox:Set("")
+				refresh()
+				notify(`deleted {name}`)
+			end,
+		},
+	})
+	actions:AddLabel(`saved to {folder}`)
+	refresh()
+end
 
 genv.UILibrary = Library
 return Library
