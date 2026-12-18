@@ -1,0 +1,4313 @@
+--!strict
+-- Spectral UI library: only the interface (window, tabs, elements, overlays, notifications).
+-- no esp, aim or game code lives here; scripts load it by url and build on it:
+--   local Library = loadstring(game:HttpGet(url))()
+-- it also sits in getgenv().UILibrary so every script on this executor shares one copy
+if not LVP_OBFUSCATED then
+	local function passthrough<T>(value: T): T
+		return value
+	end
+	LVP_NO_VIRTUALIZE = passthrough
+	LVP_ENCSTR = passthrough
+end
+
+local genv: any = if getgenv then getgenv() else _G
+local cloneref = cloneref or function<T>(instance: T): T
+	return instance
+end
+
+-- services are fetched once on first use, wrapped in cloneref, then reused
+local Services: { [string]: any } = setmetatable({}, {
+	__index = function(cache: { [string]: any }, name: string): any
+		local service = cloneref(game:GetService(name))
+		rawset(cache, name, service)
+		return service
+	end,
+}) :: any
+
+local Players = Services.Players
+local RunService = Services.RunService
+local TweenService = Services.TweenService
+local UserInputService = Services.UserInputService
+
+local function grey(value: number): Color3
+	return Color3.fromRGB(value, value, value)
+end
+
+local THEME = {
+	-- flat bands: the tab bar is the darkest so raised tabs stand out of it
+	TabBar = grey(18),
+	SubTabBar = grey(23),
+	Body = grey(20),
+
+	-- raised containers: lighter at the top, a faint highlight on their top edge and a soft shadow under them
+	RaisedTop = grey(33),
+	RaisedBottom = grey(26),
+	RaisedHighlight = Color3.new(1, 1, 1),
+	RaisedHighlightTransparency = 0.9,
+	RaisedShadow = Color3.new(0, 0, 0),
+	RaisedShadowTransparency = 0.45,
+	-- tabs and subtabs each sit in one recessed container, a few shades darker than their bar
+	TabWell = grey(14),
+	SubTabWell = grey(19),
+
+	Title = grey(236),
+	TabIdle = grey(118),
+	TabHover = grey(178),
+	TabSelected = grey(242),
+	SubTabIdle = grey(112),
+	SubTabHover = grey(172),
+	SubTabSelected = grey(238),
+
+	-- groupboxes: a raised header on a panel a step lighter than the body
+	GroupboxHeaderTop = grey(30),
+	GroupboxHeaderBottom = grey(25),
+	GroupboxBody = grey(23),
+	GroupboxTitle = grey(220),
+	LabelText = grey(165),
+	GroupboxIcon = grey(150),
+	GroupboxIconHover = grey(225),
+
+	-- toggles: recessed checkbox well, light fill when on
+	ToggleText = grey(150),
+	ToggleTextOn = grey(230),
+	CheckboxWell = grey(17),
+	CheckboxWellHover = grey(21),
+	-- the default accent: checkbox and slider fills, overlay strips, active keybinds
+	CheckboxFillTop = grey(222),
+	-- the check is cut out in a dark shade so it reads clearly on the light fill
+	Check = grey(24),
+
+	-- sliders share the checkbox look: recessed track, light gradient fill
+	SliderValue = grey(200),
+
+	-- buttons are raised like the tab indicator; their text brightens on hover
+	ButtonText = grey(190),
+	ButtonTextHover = grey(240),
+	-- pressing dims the gradient face for a moment
+	ButtonPressed = grey(205),
+
+	-- dropdowns: a raised box like the buttons, unfolding a button-faced list; the chosen option is brightest
+	OptionIdle = grey(140),
+	OptionHover = grey(205),
+	OptionSelected = grey(242),
+
+	-- popups (settings panels, dropdown lists) float over the page with a thin outline to lift them off it
+	PopupBackground = grey(27),
+	PopupStroke = grey(48),
+
+	-- text fields: a sunken box; the underline lights up while typing
+	TextboxStrokeFocus = grey(150),
+	TextboxFocusWell = grey(22),
+	TextboxText = grey(215),
+	TextboxPlaceholder = grey(95),
+
+	-- child toggles hang off a thin guide line under their parent
+	ChildGuide = grey(38),
+
+	-- colour picker: dark outline around the swatch and every picker area
+	PickerOutline = grey(12),
+	PickerCursor = Color3.new(1, 1, 1),
+}
+
+-- live theming finds every instance drawn in a theme colour by comparing colours, so no two theme
+-- entries may share one exactly, and none may be pure white or black (white is the base under every
+-- gradient face, black the picker's value fade). shades that would clash are nudged by a fraction
+-- far too small to see
+local THEME_RESERVED = { Color3.new(1, 1, 1), Color3.new(0, 0, 0) }
+
+local function colorKey(color: Color3): string
+	return string.format("%.5f,%.5f,%.5f", color.R, color.G, color.B)
+end
+
+-- returns `color`, nudged if needed so it differs from every theme colour except `key`'s own
+local function uniqueThemeColor(color: Color3, key: string?): Color3
+	local taken = {}
+	for _, reserved in THEME_RESERVED do
+		taken[colorKey(reserved)] = true
+	end
+	for other, value in THEME do
+		if other ~= key and typeof(value) == "Color3" then
+			taken[colorKey(value)] = true
+		end
+	end
+	local step = 0
+	local candidate = color
+	while taken[colorKey(candidate)] do
+		step += 1
+		local blue = color.B + (if color.B > 0.5 then -1 else 1) * step * 0.0004
+		candidate = Color3.new(color.R, color.G, blue)
+	end
+	return candidate
+end
+
+do
+	local keys = {}
+	for key, value in THEME do
+		if typeof(value) == "Color3" then
+			table.insert(keys, key)
+		end
+	end
+	table.sort(keys)
+	for _, key in keys do
+		THEME[key] = uniqueThemeColor(THEME[key], key)
+	end
+end
+
+-- the starting theme, for the reset button
+local DEFAULT_THEME = table.clone(THEME)
+
+
+local WINDOW_SIZE = Vector2.new(510, 420)
+local TOPBAR_HEIGHT = 32
+local TABBAR_HEIGHT = 30
+local SUBTABBAR_HEIGHT = 26
+local BODY_TOP = TOPBAR_HEIGHT + TABBAR_HEIGHT + SUBTABBAR_HEIGHT
+local TITLE_FONT = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Italic)
+local TAB_FONT = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold)
+local LABEL_FONT = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Medium)
+local PAGE_PADDING = 8
+local COLUMN_GAP = 8
+local GROUPBOX_GAP = 8
+local GROUPBOX_HEADER_HEIGHT = 24
+local GROUPBOX_PADDING = 8
+-- items start closer under the header than the other sides
+local GROUPBOX_CONTENT_TOP = GROUPBOX_PADDING - 4
+local GROUPBOX_ITEM_GAP = 3
+-- even size and thickness keep both bars centred on whole pixels
+local ICON_SIZE = 10
+local ICON_THICKNESS = 2
+local TOGGLE_HEIGHT = 16
+local CHECKBOX_SIZE = 14
+-- checkboxes (and the +/- above them) sit this far past the content padding, toward the panel's right edge
+local CHECKBOX_NUDGE = 3
+-- heavy-stroke check drawn at 64x64, uploaded through Studio (source: assets/check.png)
+local CHECK_IMAGE = "rbxassetid://74712385633543"
+-- 12px in the 14px box: a whole pixel size with an even 1px margin, so the check stays sharp
+local CHECK_SCALE = 12 / CHECKBOX_SIZE
+-- slider: label and value on one line, the track underneath
+local POPUP_PADDING = 8
+-- round dot used for the colour picker's cursor (source: assets/dot.png)
+local DOT_IMAGE = "rbxassetid://105730704248237"
+-- a toggle's settings button: 64x64 six-tooth gear, uploaded through Studio (source: assets/gear6.png)
+local GEAR_IMAGE = "rbxassetid://127451681037795"
+local GEAR_SIZE = 12
+-- the gear rests turned 90 degrees counter-clockwise
+local GEAR_ROTATION = -90
+local TOGGLE_SWATCH_LIMIT = 4
+-- 64x64 two-tone checkerboard shown behind see-through colours (source: assets/checker.png)
+local CHECKER_IMAGE = "rbxassetid://114147362098823"
+local CHECKER_TILE = 8
+local TEXTBOX_HEIGHT = 20
+local BUTTON_ROW_GAP = 4
+local CHILD_INDENT = 10
+local SWATCH_WIDTH = 26
+-- swatches on a toggle row are the same size as everywhere else
+local TOGGLE_SWATCH_WIDTH = SWATCH_WIDTH
+local SWATCH_HEIGHT = 14
+local PICKER_SV_SIZE = 140
+local PICKER_BAR_WIDTH = 12
+local PICKER_GAP = 6
+local PICKER_WIDTH = POPUP_PADDING * 2 + PICKER_SV_SIZE + (PICKER_GAP + PICKER_BAR_WIDTH) * 2
+local PICKER_ALPHA_WIDTH = 44
+local CONTEXT_WIDTH = 70
+-- side panels sit this far right of the window, and slide out from under its edge
+local SIDE_PANEL_WIDTH = 280
+local SIDE_PANEL_GAP = 8
+local SIDE_PANEL_TWEEN = TweenInfo.new(0.32, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local SIDE_PANEL_CLOSE_TWEEN = TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+-- the window pops in from a little smaller, and shrinks a touch as it hides
+local WINDOW_HIDDEN_SCALE = 0.94
+local WINDOW_SHOW_TWEEN = TweenInfo.new(0.28, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+local WINDOW_HIDE_TWEEN = TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+
+local KEY_BOX_MIN_WIDTH = 30
+local KEY_BOX_PADDING = 6
+local KEY_BOX_HEIGHT = 16
+-- overlays (watermark, keybind list)
+local OVERLAY_PADDING = 8
+local OVERLAY_LINE_HEIGHT = 18
+local OVERLAY_MARGIN = 10
+-- overlays ease to their new size when their text changes
+local OVERLAY_RESIZE_TWEEN = TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local NOTIFY_WIDTH = 230
+-- space between the notifications and the screen's top-right corner
+local NOTIFY_MARGIN = 10
+local NOTIFY_GAP = 6
+local NOTIFY_PADDING = 8
+local NOTIFY_DURATION = 4
+local NOTIFY_TWEEN = TweenInfo.new(0.35, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+
+-- space between a settings gear and the checkbox to its right
+local GEAR_GAP = 6
+local SETTINGS_WIDTH = 180
+local POPUP_GAP = 3
+-- the outside-click check runs a moment after an element's own handler; within this many seconds the
+-- click still counts as the one the element consumed
+local HANDLED_WINDOW = 0.1
+local BUTTON_HEIGHT = 20
+local DROPDOWN_HEIGHT = 20
+local DROPDOWN_OPTION_HEIGHT = 20
+-- even, so the +/- bars sit on whole pixels
+local DROPDOWN_ICON_SIZE = 8
+local DROPDOWN_TEXT_INSET = 8
+-- options shown at once before the list scrolls
+local DROPDOWN_VISIBLE = 5
+-- long dropdown values scroll at this many pixels a second, resting MARQUEE_PAUSE at each end
+local MARQUEE_SPEED = 30
+local MARQUEE_PAUSE = 1.2
+local MARQUEE_FADE = TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local SLIDER_TRACK_HEIGHT = 6
+local SLIDER_TRACK_GAP = 3
+local SLIDER_VALUE_WIDTH = 80
+local SLIDER_TWEEN = TweenInfo.new(0.1, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local COLLAPSE_TWEEN = TweenInfo.new(0.28, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+-- button presses: a quick dip, held at least PRESS_TIME so a fast tap still shows, then a softer rise
+local PRESS_TIME = 0.08
+local PRESS_TWEEN = TweenInfo.new(PRESS_TIME, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local RELEASE_TWEEN = TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local HOVER_TWEEN = TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local INDICATOR_TWEEN = TweenInfo.new(0.32, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+-- how fast the window catches up to the mouse; higher is snappier
+local DRAG_SMOOTHNESS = 22
+
+type RowStyle = {
+	TextSize: number,
+	-- space between a label's text and its sides
+	Padding: number,
+	-- space between the bar's left edge and the container
+	Inset: number,
+	-- label height; the container adds WELL_PADDING around the labels
+	Height: number,
+	-- the recessed container all the labels sit in
+	Well: Color3,
+	Idle: Color3,
+	Hover: Color3,
+	Selected: Color3,
+}
+
+-- gap between the container's edge and the labels / raised indicator inside it
+local WELL_PADDING = 2
+
+-- tab bar is 30px: a 24px container leaves 3px above and below
+local TAB_STYLE: RowStyle = {
+	TextSize = 13,
+	Padding = 12,
+	Inset = 6,
+	Height = 20,
+	Well = THEME.TabWell,
+	Idle = THEME.TabIdle,
+	Hover = THEME.TabHover,
+	Selected = THEME.TabSelected,
+}
+-- subtab bar is 26px: a 20px container leaves 3px above and below, matching the tab bar
+local SUBTAB_STYLE: RowStyle = {
+	TextSize = 12,
+	Padding = 10,
+	Inset = 6,
+	Height = 16,
+	Well = THEME.SubTabWell,
+	Idle = THEME.SubTabIdle,
+	Hover = THEME.SubTabHover,
+	Selected = THEME.SubTabSelected,
+}
+
+-- Roblox bakes gradients with many keypoints into a coarse texture, which shows as hard bands;
+-- every gradient here uses just two keypoints and each band gets its own frame instead
+local function linear(from: Color3, to: Color3): ColorSequence
+	return ColorSequence.new(from, to)
+end
+
+local create = LVP_NO_VIRTUALIZE(function(className: string, properties: { [string]: any }): any
+	local instance: any = Instance.new(className)
+	for property, value in properties do
+		if property ~= "Parent" then
+			instance[property] = value
+		end
+	end
+	instance.Parent = properties.Parent
+	return instance
+end)
+
+-- a square-edged band of the window with a vertical two-colour gradient
+local function strip(name: string, parent: Instance, position: number, height: number, from: Color3, to: Color3?): Frame
+	local frame = create("Frame", {
+		Name = name,
+		Position = UDim2.fromOffset(0, position),
+		Size = UDim2.new(1, 0, 0, height),
+		BackgroundColor3 = from,
+		BorderSizePixel = 0,
+		Parent = parent,
+	})
+	if to and to ~= from then
+		-- white base so the UIGradient colors come through untinted
+		frame.BackgroundColor3 = Color3.new(1, 1, 1)
+		create("UIGradient", { Rotation = 90, Color = linear(from, to), Parent = frame })
+	end
+	return frame
+end
+
+local function tween(instance: Instance, info: TweenInfo, goal: { [string]: any })
+	TweenService:Create(instance, info, goal):Play()
+end
+
+local function isClick(input: InputObject): boolean
+	local inputType = input.UserInputType
+	return inputType == Enum.UserInputType.MouseButton1 or inputType == Enum.UserInputType.Touch
+end
+
+local function guiParent(): Instance
+	if gethui then
+		return gethui()
+	end
+	local found, coreGui = pcall(function()
+		return Services.CoreGui
+	end)
+	if found and coreGui then
+		return coreGui
+	end
+	return Players.LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function newPage(name: string, parent: Instance): Frame
+	return create("Frame", {
+		Name = name,
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Visible = false,
+		ZIndex = 3,
+		Parent = parent,
+	})
+end
+
+--------------------------------------------------------------------------------
+-- Row: a horizontal strip of selectable labels, all inside one connected recessed
+-- container. the selected label sits on a raised gradient indicator that slides
+-- between them inside that container
+--------------------------------------------------------------------------------
+
+type RowItem = { Name: string, Button: TextLabel, [any]: any }
+type Row = {
+	Holder: Frame,
+	Well: Frame,
+	List: Frame,
+	Indicator: Frame,
+	Style: RowStyle,
+	Items: { RowItem },
+	Selected: RowItem?,
+	OnSelect: (item: RowItem, previous: RowItem?) -> (),
+}
+
+-- the raised container: shadow one pixel below, gradient face, faint highlight on the top edge
+local function newRaised(parent: Instance, zIndex: number): Frame
+	local raised = create("Frame", {
+		Name = "Indicator",
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.fromScale(0, 0.5),
+		BackgroundTransparency = 1,
+		Visible = false,
+		ZIndex = zIndex,
+		Parent = parent,
+	})
+	create("Frame", {
+		Name = "Shadow",
+		Position = UDim2.fromOffset(0, 1),
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = THEME.RaisedShadow,
+		BackgroundTransparency = THEME.RaisedShadowTransparency,
+		BorderSizePixel = 0,
+		ZIndex = 1,
+		Parent = raised,
+	})
+	local face = create("Frame", {
+		Name = "Face",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		ZIndex = 2,
+		Parent = raised,
+	})
+	create("UIGradient", { Rotation = 90, Color = linear(THEME.RaisedTop, THEME.RaisedBottom), Parent = face })
+	create("Frame", {
+		Name = "Highlight",
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = THEME.RaisedHighlight,
+		BackgroundTransparency = THEME.RaisedHighlightTransparency,
+		BorderSizePixel = 0,
+		ZIndex = 3,
+		Parent = raised,
+	})
+	return raised
+end
+
+local function newRow(parent: Instance, style: RowStyle, onSelect: (RowItem, RowItem?) -> ()): Row
+	local holder = create("Frame", {
+		Name = "Row",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		ZIndex = 3,
+		Parent = parent,
+	})
+	-- grows to fit its labels, so the container always hugs the row exactly
+	local well = create("Frame", {
+		Name = "Well",
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, style.Inset, 0.5, 0),
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, style.Height + WELL_PADDING * 2),
+		BackgroundColor3 = style.Well,
+		BorderSizePixel = 0,
+		Parent = holder,
+	})
+	-- layers inside the container, bottom to top: the raised indicator, the labels
+	local indicator = newRaised(well, 1)
+	local list = create("Frame", {
+		Name = "List",
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromScale(0, 1),
+		BackgroundTransparency = 1,
+		ZIndex = 2,
+		Parent = well,
+	})
+	create("UIPadding", {
+		PaddingLeft = UDim.new(0, WELL_PADDING),
+		PaddingRight = UDim.new(0, WELL_PADDING),
+		Parent = list,
+	})
+	create("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal,
+		VerticalAlignment = Enum.VerticalAlignment.Center,
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		Parent = list,
+	})
+
+	return {
+		Holder = holder,
+		Well = well,
+		List = list,
+		Indicator = indicator,
+		Style = style,
+		Items = {},
+		Selected = nil,
+		OnSelect = onSelect,
+	}
+end
+
+local function placeIndicator(row: Row, animate: boolean)
+	local item = row.Selected
+	if not item then
+		return
+	end
+	local button = item.Button
+	local position = UDim2.new(0, button.AbsolutePosition.X - row.Well.AbsolutePosition.X, 0.5, 0)
+	local size = UDim2.fromOffset(button.AbsoluteSize.X, row.Style.Height)
+	local indicator = row.Indicator
+	if animate and indicator.Visible then
+		tween(indicator, INDICATOR_TWEEN, { Position = position, Size = size })
+	else
+		indicator.Position = position
+		indicator.Size = size
+		indicator.Visible = true
+	end
+end
+
+local function selectItem(row: Row, item: RowItem)
+	local previous = row.Selected
+	if previous == item then
+		return
+	end
+	row.Selected = item
+	if previous then
+		tween(previous.Button, HOVER_TWEEN, { TextColor3 = row.Style.Idle })
+	end
+	tween(item.Button, HOVER_TWEEN, { TextColor3 = row.Style.Selected })
+	placeIndicator(row, previous ~= nil)
+	row.OnSelect(item, previous)
+end
+
+local function newLabel(item: RowItem, style: RowStyle, order: number, parent: Instance): TextLabel
+	local label = create("TextLabel", {
+		Name = item.Name,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, style.Height),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		FontFace = TAB_FONT,
+		Text = item.Name,
+		TextColor3 = style.Idle,
+		TextSize = style.TextSize,
+		LayoutOrder = order,
+		Parent = parent,
+	})
+	create("UIPadding", {
+		PaddingLeft = UDim.new(0, style.Padding),
+		PaddingRight = UDim.new(0, style.Padding),
+		Parent = label,
+	})
+	return label
+end
+
+-- builds the label for an item the caller has already filled in, then hooks up hover and click
+local function addItem(row: Row, item: RowItem, track: (RBXScriptConnection) -> ())
+	local style = row.Style
+	local order = #row.Items + 1
+	local button = newLabel(item, style, order, row.List)
+	item.Button = button
+	table.insert(row.Items, item)
+
+	local function setHover(hovering: boolean)
+		if row.Selected == item then
+			return
+		end
+		tween(button, HOVER_TWEEN, { TextColor3 = if hovering then style.Hover else style.Idle })
+	end
+	track(button.MouseEnter:Connect(function()
+		setHover(true)
+	end))
+	track(button.MouseLeave:Connect(function()
+		setHover(false)
+	end))
+	track(button.InputBegan:Connect(function(input: InputObject)
+		if isClick(input) then
+			selectItem(row, item)
+		end
+	end))
+	-- label widths change when the font finishes loading; re-place once the layout has caught up
+	track(button:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+		task.defer(placeIndicator, row, false)
+	end))
+
+	if not row.Selected then
+		selectItem(row, item)
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Window
+--------------------------------------------------------------------------------
+
+local Library = {}
+Library.__index = Library
+Library.Services = Services
+
+local Tab = {}
+Tab.__index = Tab
+
+local SubTab = {}
+SubTab.__index = SubTab
+
+local Groupbox = {}
+Groupbox.__index = Groupbox
+
+export type SubTab = typeof(setmetatable({} :: {
+	Name: string,
+	Button: TextLabel,
+	Page: Frame,
+	Tab: any,
+}, SubTab))
+
+local Toggle = {}
+Toggle.__index = Toggle
+
+export type Groupbox = typeof(setmetatable({} :: {
+	Name: string,
+	Frame: Frame,
+	Content: Frame,
+	Collapsed: boolean,
+	Window: any,
+	_iconBar: Frame,
+	_contentHeight: number,
+	_order: number,
+}, Groupbox))
+
+export type Toggle = typeof(setmetatable({} :: {
+	Text: string,
+	Value: boolean,
+	Callback: ((boolean) -> ())?,
+	Row: Frame,
+	Window: any,
+	_label: TextLabel,
+	_well: Frame,
+	_fill: Frame,
+	_overGear: boolean,
+	_inset: number,
+	_swatches: number,
+	_children: any,
+	_childHolder: Frame?,
+	_childInner: Frame?,
+}, Toggle))
+
+local Dropdown = {}
+Dropdown.__index = Dropdown
+
+local Textbox = {}
+Textbox.__index = Textbox
+
+export type TextboxOptions = {
+	Default: string?,
+	Placeholder: string?,
+}
+
+export type Textbox = typeof(setmetatable({} :: {
+	Text: string,
+	Value: string,
+	Callback: ((string) -> ())?,
+	Frame: Frame,
+	_input: TextBox,
+}, Textbox))
+
+local ColorPicker = {}
+ColorPicker.__index = ColorPicker
+
+export type ColorPickerOptions = {
+	Default: Color3?,
+	-- 0 is solid, 1 is fully see-through
+	Transparency: number?,
+}
+
+export type ColorPicker = typeof(setmetatable({} :: {
+	Text: string,
+	Value: Color3,
+	Transparency: number,
+	Callback: ((Color3, number) -> ())?,
+	Frame: Frame,
+	_hue: number,
+	_sat: number,
+	_val: number,
+	_paint: () -> (),
+}, ColorPicker))
+
+export type ButtonSpec = { Text: string, Callback: (() -> ())? }
+
+export type DropdownOptions = {
+	Values: { string },
+	-- one value, or a list of values for a multi-pick dropdown
+	Default: any,
+	-- lets several values be chosen at once; the callback then gets the list of chosen values
+	Multi: boolean?,
+}
+
+export type Dropdown = typeof(setmetatable({} :: {
+	Text: string,
+	-- the chosen value; for a multi-pick dropdown a set of chosen values (see GetSelected)
+	Value: any,
+	Values: { string },
+	Multi: boolean,
+	Callback: ((any) -> ())?,
+	Frame: Frame,
+	_valueLabel: TextLabel,
+	_options: { [string]: DropdownOption },
+}, Dropdown))
+
+type DropdownOption = { Row: Frame, Label: TextLabel }
+
+-- an open popup and the element that opened it; clicks on either keep it open
+type PopupEntry = { Frame: Frame, Anchor: GuiObject, OnClose: (() -> ())? }
+
+local Slider = {}
+Slider.__index = Slider
+
+export type SliderOptions = {
+	Min: number,
+	Max: number,
+	Default: number?,
+	-- values snap to multiples of this; also decides how many decimals are shown
+	Step: number?,
+	Suffix: string?,
+}
+
+export type Slider = typeof(setmetatable({} :: {
+	Text: string,
+	Value: number,
+	Min: number,
+	Max: number,
+	Step: number,
+	Suffix: string,
+	Callback: ((number) -> ())?,
+	Frame: Frame,
+	_decimals: number,
+	_fill: Frame,
+	_valueLabel: TextLabel,
+}, Slider))
+
+export type Tab = typeof(setmetatable({} :: {
+	Name: string,
+	Button: TextLabel,
+	-- shown while the tab has no subtabs
+	Page: Frame,
+	Window: any,
+	SubTabs: { SubTab },
+	_subRow: Row,
+}, Tab))
+
+export type Library = typeof(setmetatable({} :: {
+	ScreenGui: ScreenGui,
+	Main: Frame,
+	Topbar: Frame,
+	Title: TextLabel,
+	TabBar: Frame,
+	SubTabBar: Frame,
+	Content: Frame,
+	Tabs: { Tab },
+	-- popups live here, above the pages, so the page's clipping never cuts them off
+	Overlay: Frame,
+	_tabRow: Row,
+	_connections: { RBXScriptConnection },
+	_popups: { PopupEntry },
+	-- when a popup element last consumed a click; the outside-click check skips that click
+	_handledAt: number,
+	-- the colour of checkbox and slider fills and the overlays' strips; change it with SetAccent
+	Accent: Color3,
+	_accentHooks: { (Color3) -> () },
+	_keybinds: { any },
+	-- the keybind waiting for its new key, if any
+	_binding: any,
+	_watermark: Frame,
+	_watermarkTitle: string,
+	_keybindList: Frame,
+	_keybindRows: Frame,
+	-- which WATERMARK_INFO entries the watermark shows
+	_watermarkInfo: { [string]: boolean },
+	_renderWatermark: () -> (),
+	-- the theming subtab's pickers, by theme key, kept in step by SetThemeColor
+	_themePickers: { [string]: any },
+	_accentPicker: any,
+	_extraInfo: Frame,
+	_keybindListMode: string,
+	-- scales the whole window for the show / hide animation
+	_scale: UIScale,
+	_shown: boolean,
+	-- run by Destroy, so scripts built on the library (esp, aim) clean up with the window
+	_cleanups: { () -> () },
+}, Library))
+
+export type WindowOptions = {
+	Title: string?,
+}
+
+-- the page a tab is showing: its selected subtab's, or its own when it has none
+local function activePage(tab: Tab): Frame
+	local subTab = tab._subRow.Selected
+	return if subTab then subTab.Page else tab.Page
+end
+
+function Library.new(options: WindowOptions?): Library
+	local title = options and options.Title or "Spectral"
+
+	-- re-running a script replaces the old window instead of stacking a second one
+	local previous = genv.UILibraryWindow
+	if previous then
+		previous:Destroy()
+	end
+
+	local screenGui = create("ScreenGui", {
+		Name = "UILibrary",
+		ResetOnSpawn = false,
+		IgnoreGuiInset = true,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+		DisplayOrder = 10000,
+	})
+
+	local main = create("Frame", {
+		Name = "Main",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(WINDOW_SIZE.X, WINDOW_SIZE.Y),
+		BackgroundTransparency = 1,
+		-- Active makes Roblox show the hand cursor on hover; input still reaches InputBegan without it
+		Active = false,
+		Parent = screenGui,
+	})
+
+	-- background bands, top to bottom. the brand bar is raised exactly like the selected tab:
+	-- the same gradient face, a faint highlight along its top edge and a soft shadow underneath
+	local topbar = strip("Topbar", main, 0, TOPBAR_HEIGHT, THEME.RaisedTop, THEME.RaisedBottom)
+	strip("TabBarBackground", main, TOPBAR_HEIGHT, TABBAR_HEIGHT, THEME.TabBar)
+	strip("SubTabBarBackground", main, TOPBAR_HEIGHT + TABBAR_HEIGHT, SUBTABBAR_HEIGHT, THEME.SubTabBar)
+	strip("Body", main, BODY_TOP, WINDOW_SIZE.Y - BODY_TOP, THEME.Body)
+
+	create("Frame", {
+		Name = "BrandHighlight",
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = THEME.RaisedHighlight,
+		BackgroundTransparency = THEME.RaisedHighlightTransparency,
+		BorderSizePixel = 0,
+		Interactable = false,
+		ZIndex = 2,
+		Parent = main,
+	})
+
+	-- soft shadow under the brand bar, like the one under the selected tab
+	create("Frame", {
+		Name = "BrandShadow",
+		Position = UDim2.fromOffset(0, TOPBAR_HEIGHT),
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = THEME.RaisedShadow,
+		BackgroundTransparency = THEME.RaisedShadowTransparency,
+		BorderSizePixel = 0,
+		Interactable = false,
+		ZIndex = 2,
+		Parent = main,
+	})
+
+	-- text, rows and content sit above the background bands
+	local titleLabel = create("TextLabel", {
+		Name = "Title",
+		Size = UDim2.new(1, 0, 0, TOPBAR_HEIGHT),
+		BackgroundTransparency = 1,
+		FontFace = TITLE_FONT,
+		Text = title,
+		TextColor3 = THEME.Title,
+		TextSize = 17,
+		Interactable = false,
+		ZIndex = 3,
+		Parent = main,
+	})
+	local tabBar = create("Frame", {
+		Name = "TabBar",
+		Position = UDim2.fromOffset(0, TOPBAR_HEIGHT),
+		Size = UDim2.new(1, 0, 0, TABBAR_HEIGHT),
+		BackgroundTransparency = 1,
+		ZIndex = 3,
+		Parent = main,
+	})
+	local subTabBar = create("Frame", {
+		Name = "SubTabBar",
+		Position = UDim2.fromOffset(0, TOPBAR_HEIGHT + TABBAR_HEIGHT),
+		Size = UDim2.new(1, 0, 0, SUBTABBAR_HEIGHT),
+		BackgroundTransparency = 1,
+		ZIndex = 3,
+		Parent = main,
+	})
+	local content = create("Frame", {
+		Name = "Content",
+		Position = UDim2.fromOffset(0, BODY_TOP),
+		Size = UDim2.new(1, 0, 1, -BODY_TOP),
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+		ZIndex = 3,
+		Parent = main,
+	})
+
+	local overlay = create("Frame", {
+		Name = "Overlay",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		ZIndex = 10,
+		Parent = main,
+	})
+
+	local self = setmetatable({
+		ScreenGui = screenGui,
+		Main = main,
+		Topbar = topbar,
+		Title = titleLabel,
+		TabBar = tabBar,
+		SubTabBar = subTabBar,
+		Content = content,
+		Tabs = {},
+		Overlay = overlay,
+		_tabRow = nil :: any,
+		_connections = {},
+		_popups = {},
+		_handledAt = 0,
+		Accent = THEME.CheckboxFillTop,
+		_accentHooks = {},
+		_keybinds = {},
+		_binding = nil,
+		_watermark = nil :: any,
+		_watermarkTitle = title,
+		_keybindList = nil :: any,
+		_keybindRows = nil :: any,
+		_watermarkInfo = {},
+		_themePickers = {},
+		_keybindListMode = "all",
+		_scale = create("UIScale", { Scale = WINDOW_HIDDEN_SCALE, Parent = main }),
+		_shown = true,
+		_cleanups = {},
+		_accentPicker = nil,
+		_extraInfo = nil :: any,
+		_renderWatermark = function() end,
+	}, Library)
+
+	self._tabRow = newRow(tabBar, TAB_STYLE, function(item: RowItem, previousItem: RowItem?)
+		local tab = item :: any
+		local previousTab = previousItem :: any
+		self:_closePopups(0)
+		if previousTab then
+			previousTab._subRow.Holder.Visible = false
+			activePage(previousTab).Visible = false
+		end
+		tab._subRow.Holder.Visible = true
+		activePage(tab).Visible = true
+		-- the subtab row was hidden, so its underline may be stale
+		placeIndicator(tab._subRow, false)
+	end)
+
+	-- a click anywhere outside the open popups closes them, innermost first
+	self:_track(UserInputService.InputBegan:Connect(function(input: InputObject)
+		-- a click a popup element already acted on (picking a dropdown option) isn't an outside click.
+		-- Roblox reuses one InputObject for every click, so the click is recognised by its timing
+		if not isClick(input) or #self._popups == 0 or os.clock() - self._handledAt < HANDLED_WINDOW then
+			return
+		end
+		local keep = 0
+		for index, entry in self._popups do
+			if self:_mouseOver(entry.Frame) or self:_mouseOver(entry.Anchor) then
+				keep = index
+			end
+		end
+		self:_closePopups(keep)
+	end))
+
+	-- only the topbar grabs the window, so content inside can be clicked normally
+	self:_makeDraggable(topbar, main)
+	self:_listenKeybinds()
+	self:_buildWatermark()
+	self:_buildKeybindList()
+	self:_buildExtraInfo()
+	-- the menu tab is built once the script has added its own tabs, so it always comes last
+	task.defer(function()
+		if genv.UILibraryWindow == self then
+			self:_buildMenu()
+		end
+	end)
+	screenGui.Parent = guiParent()
+	genv.UILibraryWindow = self
+	-- pop in
+	tween(self._scale, WINDOW_SHOW_TWEEN, { Scale = 1 })
+	return self
+end
+
+-- shows or hides the window with a short scale animation. hiding waits for the shrink to finish
+-- before the window disappears; showing again partway through picks up from where it is
+function Library.SetVisible(self: Library, visible: boolean)
+	if self._shown == visible then
+		return
+	end
+	self._shown = visible
+	self:_closePopups(0)
+	if visible then
+		self.Main.Visible = true
+		tween(self._scale, WINDOW_SHOW_TWEEN, { Scale = 1 })
+		return
+	end
+	local shrink = TweenService:Create(self._scale, WINDOW_HIDE_TWEEN, { Scale = WINDOW_HIDDEN_SCALE })
+	shrink.Completed:Connect(function(state: Enum.PlaybackState)
+		if state == Enum.PlaybackState.Completed and not self._shown then
+			self.Main.Visible = false
+		end
+	end)
+	shrink:Play()
+end
+
+-- runs `cleanup` when the window is destroyed (a re-run of the script replaces the window, so
+-- anything a script draws outside it should go too)
+function Library.OnDestroy(self: Library, cleanup: () -> ())
+	table.insert(self._cleanups, cleanup)
+end
+
+function Library._track(self: Library, connection: RBXScriptConnection)
+	table.insert(self._connections, connection)
+end
+
+function Library._mouseOver(self: Library, gui: GuiObject): boolean
+	-- AbsolutePosition is measured below Roblox's topbar even with IgnoreGuiInset, while the mouse location
+	-- is measured from the top of the screen; the ScreenGui's own offset converts one into the other
+	local mouse = UserInputService:GetMouseLocation() + self.ScreenGui.AbsolutePosition
+	local position, size = gui.AbsolutePosition, gui.AbsoluteSize
+	return mouse.X >= position.X and mouse.X < position.X + size.X and mouse.Y >= position.Y and mouse.Y < position.Y + size.Y
+end
+
+-- nothing in the library sinks input, so a click on a popup also reaches whatever is under it.
+-- elements check this first and ignore clicks that landed on a popup they aren't part of
+function Library._blocked(self: Library, gui: GuiObject): boolean
+	local popups = self._popups
+	for index = #popups, 1, -1 do
+		local frame = popups[index].Frame
+		if self:_mouseOver(frame) then
+			return not gui:IsDescendantOf(frame)
+		end
+	end
+	return false
+end
+
+function Library._closePopups(self: Library, keep: number)
+	local popups = self._popups
+	for index = #popups, keep + 1, -1 do
+		local entry = table.remove(popups, index) :: PopupEntry
+		entry.Frame.Visible = false
+		if entry.OnClose then
+			entry.OnClose()
+		end
+	end
+end
+
+function Library._isOpen(self: Library, frame: Frame): boolean
+	for _, entry in self._popups do
+		if entry.Frame == frame then
+			return true
+		end
+	end
+	return false
+end
+
+-- opens a popup at an absolute screen position. popups opened from inside another popup stack on
+-- top of it; anything else closes what was open first
+function Library._openPopup(self: Library, frame: Frame, anchor: GuiObject, position: Vector2, onClose: (() -> ())?)
+	local popups = self._popups
+	local keep = 0
+	for index, entry in popups do
+		if anchor:IsDescendantOf(entry.Frame) then
+			keep = index
+		end
+	end
+	self:_closePopups(keep)
+	-- placed relative to the window so popups ride along when it's dragged
+	local origin = self.Main.AbsolutePosition
+	frame.Position = UDim2.fromOffset(math.round(position.X - origin.X), math.round(position.Y - origin.Y))
+	frame.ZIndex = #popups + 1
+	frame.Visible = true
+	table.insert(popups, { Frame = frame, Anchor = anchor, OnClose = onClose })
+end
+
+-- an invisible button filling a popup or overlay, under its contents. buttons swallow clicks, so
+-- nothing behind it (the window or the game) reacts to a click that lands on it
+local function sinkInput(frame: GuiObject): TextButton
+	return create("TextButton", {
+		Name = "Sink",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Text = "",
+		AutoButtonColor = false,
+		Selectable = false,
+		ZIndex = 0,
+		Parent = frame,
+	})
+end
+
+-- a floating panel: flat background, 1px outline, and a padded content list sized to fit
+local function newPopup(window: any, name: string, width: number, padding: number, gap: number): (Frame, Frame)
+	local frame = create("Frame", {
+		Name = name,
+		Size = UDim2.fromOffset(width, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = THEME.PopupBackground,
+		BorderSizePixel = 0,
+		Visible = false,
+		Parent = window.Overlay,
+	})
+	sinkInput(frame)
+	create("UIStroke", {
+		Color = THEME.PopupStroke,
+		Thickness = 1,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		Parent = frame,
+	})
+	local content = create("Frame", {
+		Name = "Content",
+		Size = UDim2.fromScale(1, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Parent = frame,
+	})
+	create("UIPadding", {
+		PaddingTop = UDim.new(0, padding),
+		PaddingBottom = UDim.new(0, padding),
+		PaddingLeft = UDim.new(0, padding),
+		PaddingRight = UDim.new(0, padding),
+		Parent = content,
+	})
+	create("UIListLayout", {
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		Padding = UDim.new(0, gap),
+		Parent = content,
+	})
+	return frame, content
+end
+
+-- gives a popup the button look: gradient face with a faint highlight along its top edge
+local function raisePopup(frame: Frame)
+	frame.BackgroundColor3 = Color3.new(1, 1, 1)
+	create("UIGradient", { Rotation = 90, Color = linear(THEME.RaisedTop, THEME.RaisedBottom), Parent = frame })
+	create("Frame", {
+		Name = "Highlight",
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = THEME.RaisedHighlight,
+		BackgroundTransparency = THEME.RaisedHighlightTransparency,
+		BorderSizePixel = 0,
+		Interactable = false,
+		ZIndex = 2,
+		Parent = frame,
+	})
+end
+
+-- closes one popup along with anything stacked on top of it
+function Library._closePopup(self: Library, frame: Frame)
+	for index, entry in self._popups do
+		if entry.Frame == frame then
+			self:_closePopups(index - 1)
+			return
+		end
+	end
+end
+
+-- the mouse in the same space as AbsolutePosition (see _mouseOver)
+function Library._mouse(self: Library): Vector2
+	return UserInputService:GetMouseLocation() + self.ScreenGui.AbsolutePosition
+end
+
+-- the accent's gradient: the colour at the top easing a quarter darker at the bottom
+local function accentSequence(color: Color3): ColorSequence
+	return linear(color, color:Lerp(Color3.new(0, 0, 0), 0.24))
+end
+
+-- runs `apply` with the accent now and again whenever SetAccent changes it
+function Library._onAccent(self: Library, apply: (Color3) -> ())
+	table.insert(self._accentHooks, apply)
+	apply(self.Accent)
+end
+
+-- tints a fill gradient (checkbox fills, slider fills) with the accent
+function Library._accentGradient(self: Library, gradient: UIGradient)
+	self:_onAccent(function(color)
+		gradient.Color = accentSequence(color)
+	end)
+end
+
+-- recolours everything drawn in the accent: checkbox and slider fills, the watermark strip and
+-- active keybinds in the keybind list
+function Library.SetAccent(self: Library, color: Color3)
+	self.Accent = color
+	for _, apply in self._accentHooks do
+		apply(color)
+	end
+end
+
+-- every instance property a theme colour can sit in
+local COLOR_PROPERTIES: { [string]: { string } } = {
+	GuiObject = { "BackgroundColor3" },
+	TextLabel = { "TextColor3" },
+	TextButton = { "TextColor3" },
+	TextBox = { "TextColor3", "PlaceholderColor3" },
+	ImageLabel = { "ImageColor3" },
+	ImageButton = { "ImageColor3" },
+	ScrollingFrame = { "ScrollBarImageColor3" },
+	UIStroke = { "Color" },
+}
+
+-- recolours one theme entry everywhere it's drawn: every instance in the window and overlays, the
+-- tab rows' styles, and everything made from now on
+function Library.SetThemeColor(self: Library, key: string, color: Color3)
+	local old = THEME[key]
+	if typeof(old) ~= "Color3" then
+		return
+	end
+	color = uniqueThemeColor(color, key)
+	if color == old then
+		return
+	end
+	THEME[key] = color
+	for _, style in { TAB_STYLE, SUBTAB_STYLE } :: { any } do
+		for field, value in style do
+			if value == old then
+				style[field] = color
+			end
+		end
+	end
+	for _, instance in self.ScreenGui:GetDescendants() do
+		if instance:IsA("UIGradient") then
+			local keypoints = instance.Color.Keypoints
+			local changed = false
+			for index, keypoint in keypoints do
+				if keypoint.Value == old then
+					keypoints[index] = ColorSequenceKeypoint.new(keypoint.Time, color)
+					changed = true
+				end
+			end
+			if changed then
+				instance.Color = ColorSequence.new(keypoints)
+			end
+		else
+			for className, properties in COLOR_PROPERTIES do
+				if instance:IsA(className) then
+					for _, property in properties do
+						if (instance :: any)[property] == old then
+							(instance :: any)[property] = color
+						end
+					end
+				end
+			end
+		end
+	end
+	local picker = self._themePickers[key]
+	if picker and picker.Value ~= color then
+		picker:Set(color, nil, true)
+	end
+end
+
+-- the theme as a short text: every colour as hex, plus the accent
+function Library.ExportTheme(self: Library): string
+	local colors = {}
+	for key, value in THEME do
+		if typeof(value) == "Color3" then
+			colors[key] = value:ToHex()
+		end
+	end
+	return Services.HttpService:JSONEncode({ Accent = self.Accent:ToHex(), Colors = colors })
+end
+
+-- applies a theme made by ExportTheme; returns false if the text isn't one
+function Library.ImportTheme(self: Library, text: string): boolean
+	local ok, data = pcall(function()
+		return Services.HttpService:JSONDecode(text)
+	end)
+	if not ok or type(data) ~= "table" or type(data.Colors) ~= "table" then
+		return false
+	end
+	for key, hex in data.Colors do
+		local valid, color = pcall(Color3.fromHex, hex)
+		if valid and typeof(THEME[key]) == "Color3" then
+			self:SetThemeColor(key, color)
+		end
+	end
+	if type(data.Accent) == "string" then
+		local valid, color = pcall(Color3.fromHex, data.Accent)
+		if valid then
+			self:SetAccent(color)
+			if self._accentPicker then
+				self._accentPicker:Set(color, nil, true)
+			end
+		end
+	end
+	return true
+end
+
+-- the theming subtab's picker groups: { groupbox title, column, { { theme key, label } } }
+local THEME_GROUPS = {
+	{ "window", "left", {
+		{ "TabBar", "tab bar" },
+		{ "SubTabBar", "subtab bar" },
+		{ "Body", "body" },
+		{ "Title", "title" },
+		{ "RaisedTop", "brand bar / raised top" },
+		{ "RaisedBottom", "brand bar / raised bottom" },
+		{ "RaisedHighlight", "glare" },
+		{ "RaisedShadow", "shadow" },
+	} },
+	{ "tabs", "left", {
+		{ "TabWell", "tab container" },
+		{ "TabIdle", "tab text" },
+		{ "TabHover", "tab hover" },
+		{ "TabSelected", "tab selected" },
+		{ "SubTabWell", "subtab container" },
+		{ "SubTabIdle", "subtab text" },
+		{ "SubTabHover", "subtab hover" },
+		{ "SubTabSelected", "subtab selected" },
+	} },
+	{ "groupboxes", "right", {
+		{ "GroupboxHeaderTop", "header top" },
+		{ "GroupboxHeaderBottom", "header bottom" },
+		{ "GroupboxBody", "body" },
+		{ "GroupboxTitle", "title" },
+		{ "LabelText", "label text" },
+		{ "GroupboxIcon", "icons" },
+		{ "GroupboxIconHover", "icons hover" },
+	} },
+	{ "elements", "right", {
+		{ "ToggleText", "toggle text" },
+		{ "ToggleTextOn", "toggle text on" },
+		{ "CheckboxWell", "checkbox" },
+		{ "CheckboxWellHover", "checkbox hover" },
+		{ "Check", "check mark" },
+		{ "SliderValue", "slider value" },
+		{ "ButtonText", "button text" },
+		{ "ButtonTextHover", "button text hover" },
+		{ "ButtonPressed", "button pressed" },
+		{ "OptionIdle", "option text" },
+		{ "OptionHover", "option hover" },
+		{ "OptionSelected", "option selected" },
+		{ "ChildGuide", "child toggle line" },
+	} },
+	{ "popups & fields", "left", {
+		{ "PopupBackground", "popup background" },
+		{ "PopupStroke", "popup outline" },
+		{ "TextboxText", "field text" },
+		{ "TextboxPlaceholder", "field placeholder" },
+		{ "TextboxFocusWell", "field focused" },
+		{ "TextboxStrokeFocus", "field underline" },
+		{ "PickerOutline", "picker outline" },
+		{ "PickerCursor", "picker cursor" },
+	} },
+}
+
+function Library._buildTheming(self: Library, theming: any)
+	local presets = theming:AddGroupbox("theme", "left")
+	self._accentPicker = presets:AddColorPicker("accent", { Default = self.Accent }, function(color)
+		self:SetAccent(color)
+	end)
+	local code = presets:AddTextbox("theme code", { Placeholder = "paste a theme here" })
+	presets:AddButtons({
+		{
+			Text = "export",
+			Callback = function()
+				local text = self:ExportTheme()
+				code:Set(text)
+				if setclipboard then
+					pcall(setclipboard, text)
+				end
+				self:Notify({ Title = "theme", Text = "exported and copied to the clipboard", Duration = 3 })
+			end,
+		},
+		{
+			Text = "import",
+			Callback = function()
+				if self:ImportTheme(code.Value) then
+					self:Notify({ Title = "theme", Text = "imported", Duration = 3 })
+				else
+					self:Notify({ Title = "theme", Text = "that isn't a theme code", Duration = 3 })
+				end
+			end,
+		},
+		{
+			Text = "reset",
+			Callback = function()
+				for key, value in DEFAULT_THEME do
+					if typeof(value) == "Color3" then
+						self:SetThemeColor(key, value)
+					end
+				end
+				self:SetAccent(DEFAULT_THEME.CheckboxFillTop)
+				self._accentPicker:Set(DEFAULT_THEME.CheckboxFillTop, nil, true)
+			end,
+		},
+	})
+
+	for _, group in THEME_GROUPS do
+		local box = theming:AddGroupbox(group[1], group[2])
+		for _, entry in group[3] do
+			local key = entry[1]
+			-- dragging a picker fires every frame; the recolour runs at most once a frame
+			local pending: Color3? = nil
+			self._themePickers[key] = box:AddColorPicker(entry[2], { Default = THEME[key] }, function(color)
+				local first = pending == nil
+				pending = color
+				if first then
+					task.defer(function()
+						local latest = pending :: Color3
+						pending = nil
+						self:SetThemeColor(key, latest)
+					end)
+				end
+			end)
+		end
+	end
+end
+
+function Library.AddTab(self: Library, name: string): Tab
+	local tab = setmetatable({
+		Name = name,
+		Button = nil :: any,
+		Page = newPage(name, self.Content),
+		Window = self,
+		SubTabs = {},
+		_subRow = nil :: any,
+	}, Tab)
+
+	tab._subRow = newRow(self.SubTabBar, SUBTAB_STYLE, function(item: RowItem, previousItem: RowItem?)
+		-- only swap pages when this tab is the one on screen; otherwise selecting it later shows the right page
+		if self._tabRow.Selected ~= (tab :: any) then
+			return
+		end
+		local previousPage = if previousItem then previousItem.Page else tab.Page
+		previousPage.Visible = false
+		item.Page.Visible = true
+	end)
+	tab._subRow.Holder.Name = name
+	tab._subRow.Holder.Visible = false
+
+	table.insert(self.Tabs, tab)
+	addItem(self._tabRow, tab :: any, function(connection)
+		self:_track(connection)
+	end)
+	return tab
+end
+
+function Library.SelectTab(self: Library, tab: Tab)
+	selectItem(self._tabRow, tab :: any)
+end
+
+function Tab.AddSubTab(self: Tab, name: string): SubTab
+	local window = self.Window
+	local subTab = setmetatable({
+		Name = name,
+		Button = nil :: any,
+		Page = newPage(`{self.Name}/{name}`, window.Content),
+		Tab = self,
+	}, SubTab)
+	table.insert(self.SubTabs, subTab)
+	addItem(self._subRow, subTab :: any, function(connection)
+		window:_track(connection)
+	end)
+	return subTab
+end
+
+function Tab.SelectSubTab(self: Tab, subTab: SubTab)
+	selectItem(self._subRow, subTab :: any)
+end
+
+--------------------------------------------------------------------------------
+-- Groupbox: a titled panel in the left or right column of a page
+--------------------------------------------------------------------------------
+
+local pageColumns: { [Frame]: { Left: Frame, Right: Frame } } = setmetatable({}, { __mode = "k" }) :: any
+
+local function newColumn(name: string, page: Frame, position: UDim2): Frame
+	-- columns scroll when their groupboxes run past the bottom of the page
+	local column = create("ScrollingFrame", {
+		Name = name,
+		Position = position,
+		Size = UDim2.new(0.5, -COLUMN_GAP / 2, 1, 0),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		ScrollBarThickness = 2,
+		ScrollBarImageColor3 = THEME.GroupboxIcon,
+		ScrollBarImageTransparency = 0.4,
+		ElasticBehavior = Enum.ElasticBehavior.Never,
+		Parent = page,
+	})
+	-- room for the last groupbox's shadow
+	create("UIPadding", { PaddingBottom = UDim.new(0, 2), Parent = column })
+	create("UIListLayout", {
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		Padding = UDim.new(0, GROUPBOX_GAP),
+		Parent = column,
+	})
+	return column
+end
+
+-- pages get their two columns the first time a groupbox goes on them
+local function columnsOf(page: Frame): { Left: Frame, Right: Frame }
+	local columns = pageColumns[page]
+	if columns then
+		return columns
+	end
+	create("UIPadding", {
+		PaddingTop = UDim.new(0, PAGE_PADDING),
+		PaddingBottom = UDim.new(0, PAGE_PADDING),
+		PaddingLeft = UDim.new(0, PAGE_PADDING),
+		PaddingRight = UDim.new(0, PAGE_PADDING),
+		Parent = page,
+	})
+	columns = {
+		Left = newColumn("Left", page, UDim2.new()),
+		Right = newColumn("Right", page, UDim2.new(0.5, COLUMN_GAP / 2, 0, 0)),
+	}
+	pageColumns[page] = columns
+	return columns
+end
+
+local function addGroupbox(window: any, page: Frame, name: string, side: ("left" | "right")?): Groupbox
+	local columns = columnsOf(page)
+	local column = if side == "right" then columns.Right else columns.Left
+
+	-- sized by hand instead of AutomaticSize so the height can tween when it collapses
+	local frame = create("Frame", {
+		Name = name,
+		Size = UDim2.new(1, 0, 0, GROUPBOX_HEADER_HEIGHT),
+		BackgroundTransparency = 1,
+		LayoutOrder = #column:GetChildren(),
+		Parent = column,
+	})
+	-- same raised treatment as the tab containers: soft shadow below, highlight on the top edge
+	create("Frame", {
+		Name = "Shadow",
+		Position = UDim2.fromOffset(0, 1),
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = THEME.RaisedShadow,
+		BackgroundTransparency = THEME.RaisedShadowTransparency,
+		BorderSizePixel = 0,
+		ZIndex = 1,
+		Parent = frame,
+	})
+	create("Frame", {
+		Name = "Background",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = THEME.GroupboxBody,
+		BorderSizePixel = 0,
+		ZIndex = 2,
+		Parent = frame,
+	})
+	local header = strip("Header", frame, 0, GROUPBOX_HEADER_HEIGHT, THEME.GroupboxHeaderTop, THEME.GroupboxHeaderBottom)
+	header.ZIndex = 4
+	create("Frame", {
+		Name = "Highlight",
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = THEME.RaisedHighlight,
+		BackgroundTransparency = THEME.RaisedHighlightTransparency,
+		BorderSizePixel = 0,
+		ZIndex = 5,
+		Parent = frame,
+	})
+	create("TextLabel", {
+		Name = "Title",
+		Position = UDim2.fromOffset(GROUPBOX_PADDING, 0),
+		Size = UDim2.new(1, -GROUPBOX_PADDING * 2, 0, GROUPBOX_HEADER_HEIGHT),
+		BackgroundTransparency = 1,
+		FontFace = TAB_FONT,
+		Text = name,
+		TextColor3 = THEME.GroupboxTitle,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Interactable = false,
+		ZIndex = 6,
+		Parent = frame,
+	})
+
+	-- the +: two 2px bars drawn as frames; the vertical one folds away to leave a -.
+	-- centred over the checkbox column so the header icon and the checks line up
+	local checkColumn = GROUPBOX_PADDING - CHECKBOX_NUDGE + CHECKBOX_SIZE / 2
+	local icon = create("Frame", {
+		Name = "Icon",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(1, -checkColumn, 0, GROUPBOX_HEADER_HEIGHT / 2),
+		-- the hit area is larger than the drawing so it's easy to click
+		Size = UDim2.fromOffset(ICON_SIZE + 8, ICON_SIZE + 8),
+		BackgroundTransparency = 1,
+		ZIndex = 6,
+		Parent = frame,
+	})
+	local horizontal = create("Frame", {
+		Name = "Horizontal",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(ICON_SIZE, ICON_THICKNESS),
+		BackgroundColor3 = THEME.GroupboxIcon,
+		BorderSizePixel = 0,
+		Interactable = false,
+		Parent = icon,
+	})
+	local vertical = create("Frame", {
+		Name = "Vertical",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(ICON_THICKNESS, ICON_SIZE),
+		BackgroundColor3 = THEME.GroupboxIcon,
+		BorderSizePixel = 0,
+		Interactable = false,
+		Parent = icon,
+	})
+
+	-- the body clips its content, so collapsing reads as the panel rolling up under the header
+	local body = create("Frame", {
+		Name = "Body",
+		Position = UDim2.fromOffset(0, GROUPBOX_HEADER_HEIGHT),
+		Size = UDim2.new(1, 0, 1, -GROUPBOX_HEADER_HEIGHT),
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+		ZIndex = 3,
+		Parent = frame,
+	})
+	local content = create("Frame", {
+		Name = "Content",
+		Size = UDim2.fromScale(1, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Parent = body,
+	})
+	create("UIPadding", {
+		PaddingTop = UDim.new(0, GROUPBOX_CONTENT_TOP),
+		PaddingBottom = UDim.new(0, GROUPBOX_PADDING),
+		PaddingLeft = UDim.new(0, GROUPBOX_PADDING),
+		PaddingRight = UDim.new(0, GROUPBOX_PADDING),
+		Parent = content,
+	})
+	create("UIListLayout", {
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		Padding = UDim.new(0, GROUPBOX_ITEM_GAP),
+		Parent = content,
+	})
+
+	local groupbox = setmetatable({
+		Name = name,
+		Frame = frame,
+		Content = content,
+		Collapsed = false,
+		Window = window,
+		_iconBar = vertical,
+		_contentHeight = 0,
+		_order = 0,
+	}, Groupbox)
+
+	-- follow the content's height while expanded, so adding items grows the panel
+	window:_track(content:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+		groupbox._contentHeight = content.AbsoluteSize.Y
+		if not groupbox.Collapsed then
+			frame.Size = UDim2.new(1, 0, 0, GROUPBOX_HEADER_HEIGHT + groupbox._contentHeight)
+		end
+	end))
+
+	local function setIconColor(color: Color3)
+		tween(horizontal, HOVER_TWEEN, { BackgroundColor3 = color })
+		tween(vertical, HOVER_TWEEN, { BackgroundColor3 = color })
+	end
+	window:_track(icon.MouseEnter:Connect(function()
+		setIconColor(THEME.GroupboxIconHover)
+	end))
+	window:_track(icon.MouseLeave:Connect(function()
+		setIconColor(THEME.GroupboxIcon)
+	end))
+	window:_track(icon.InputBegan:Connect(function(input: InputObject)
+		if isClick(input) and not window:_blocked(icon) then
+			window:_closePopups(0)
+			groupbox:SetCollapsed(not groupbox.Collapsed)
+		end
+	end))
+
+	return groupbox
+end
+
+function Tab.AddGroupbox(self: Tab, name: string, side: ("left" | "right")?): Groupbox
+	return addGroupbox(self.Window, self.Page, name, side)
+end
+
+function SubTab.AddGroupbox(self: SubTab, name: string, side: ("left" | "right")?): Groupbox
+	return addGroupbox(self.Tab.Window, self.Page, name, side)
+end
+
+-- collapsing folds the + into a - and rolls the panel up to just its header
+function Groupbox.SetCollapsed(self: Groupbox, collapsed: boolean)
+	if self.Collapsed == collapsed then
+		return
+	end
+	self.Collapsed = collapsed
+	local height = GROUPBOX_HEADER_HEIGHT + (if collapsed then 0 else self._contentHeight)
+	tween(self.Frame, COLLAPSE_TWEEN, { Size = UDim2.new(1, 0, 0, height) })
+	tween(self._iconBar, COLLAPSE_TWEEN, {
+		Size = UDim2.fromOffset(ICON_THICKNESS, if collapsed then 0 else ICON_SIZE),
+	})
+end
+
+-- steps by two: the odd order right after a toggle is kept for its child toggles
+function Groupbox._nextOrder(self: Groupbox): number
+	self._order += 2
+	return self._order
+end
+
+function Groupbox.AddLabel(self: Groupbox, text: string): TextLabel
+	return create("TextLabel", {
+		Name = "Label",
+		Size = UDim2.new(1, 0, 0, 16),
+		BackgroundTransparency = 1,
+		FontFace = LABEL_FONT,
+		Text = text,
+		TextColor3 = THEME.LabelText,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		LayoutOrder = self:_nextOrder(),
+		Parent = self.Content,
+	})
+end
+
+-- a toggle row: label on the left, checkbox on the right; clicking anywhere on the row flips it
+function Groupbox.AddToggle(self: Groupbox, text: string, default: boolean?, callback: ((boolean) -> ())?): Toggle
+	local window = self.Window
+	local row = create("Frame", {
+		Name = text,
+		Size = UDim2.new(1, 0, 0, TOGGLE_HEIGHT),
+		BackgroundTransparency = 1,
+		LayoutOrder = self:_nextOrder(),
+		Parent = self.Content,
+	})
+	local label = create("TextLabel", {
+		Name = "Label",
+		Size = UDim2.new(1, -(CHECKBOX_SIZE + 8 - CHECKBOX_NUDGE), 1, 0),
+		BackgroundTransparency = 1,
+		FontFace = TAB_FONT,
+		Text = text,
+		TextColor3 = THEME.ToggleText,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Interactable = false,
+		Parent = row,
+	})
+	-- the well sits 1px in from the checkbox's edge; its black outline makes up the rest, like a swatch's
+	local well = create("Frame", {
+		Name = "Checkbox",
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, CHECKBOX_NUDGE - 1, 0.5, 0),
+		Size = UDim2.fromOffset(CHECKBOX_SIZE - 2, CHECKBOX_SIZE - 2),
+		BackgroundColor3 = THEME.CheckboxWell,
+		BorderSizePixel = 0,
+		Interactable = false,
+		Parent = row,
+	})
+	-- the fill grows out from the centre of the well when switched on, carrying the check with it
+	local fill = create("Frame", {
+		Name = "Fill",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(0, 0),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		Interactable = false,
+		Parent = well,
+	})
+	window:_accentGradient(create("UIGradient", { Rotation = 90, Parent = fill }))
+	create("UIStroke", {
+		Color = THEME.PickerOutline,
+		Thickness = 1,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		LineJoinMode = Enum.LineJoinMode.Miter,
+		Parent = well,
+	})
+	create("ImageLabel", {
+		Name = "Check",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromScale(CHECK_SCALE, CHECK_SCALE),
+		BackgroundTransparency = 1,
+		Image = CHECK_IMAGE,
+		ImageColor3 = THEME.Check,
+		Interactable = false,
+		Parent = fill,
+	})
+
+	local toggle = setmetatable({
+		Text = text,
+		Value = false,
+		Callback = callback,
+		Row = row,
+		Window = window,
+		_label = label,
+		_well = well,
+		_fill = fill,
+		_overGear = false,
+		-- how far in from the checkbox's right edge the next swatch or settings button goes
+		_inset = CHECKBOX_SIZE + GEAR_GAP,
+		_swatches = 0,
+		_children = nil,
+		_childHolder = nil,
+		_childInner = nil,
+	}, Toggle)
+
+	window:_track(row.MouseEnter:Connect(function()
+		tween(well, HOVER_TWEEN, { BackgroundColor3 = THEME.CheckboxWellHover })
+	end))
+	window:_track(row.MouseLeave:Connect(function()
+		tween(well, HOVER_TWEEN, { BackgroundColor3 = THEME.CheckboxWell })
+	end))
+	window:_track(row.InputBegan:Connect(function(input: InputObject)
+		if isClick(input) and not toggle._overGear and not window:_blocked(row) then
+			toggle:Set(not toggle.Value)
+		end
+	end))
+
+	toggle:Set(default == true, true)
+	return toggle
+end
+
+function Toggle.Set(self: Toggle, value: boolean, instant: boolean?)
+	local changed = self.Value ~= value
+	self.Value = value
+	local fillSize = if value then CHECKBOX_SIZE - 2 else 0
+	local goalFill = { Size = UDim2.fromOffset(fillSize, fillSize) }
+	local goalLabel = { TextColor3 = if value then THEME.ToggleTextOn else THEME.ToggleText }
+	if instant then
+		self._fill.Size = goalFill.Size
+		self._label.TextColor3 = goalLabel.TextColor3
+	else
+		tween(self._fill, HOVER_TWEEN, goalFill)
+		tween(self._label, HOVER_TWEEN, goalLabel)
+	end
+	if self._childHolder then
+		self:_showChildren(value, instant)
+	end
+	if changed and self.Callback then
+		task.spawn(self.Callback, value)
+	end
+end
+
+-- a slider: label on the left and the value on the right, with the track underneath spanning the
+-- row out to the checkbox column. click or drag anywhere on the track to set it
+function Groupbox.AddSlider(self: Groupbox, text: string, options: SliderOptions, callback: ((number) -> ())?): Slider
+	local window = self.Window
+	local step = options.Step or 1
+	local frame = create("Frame", {
+		Name = text,
+		Size = UDim2.new(1, 0, 0, TOGGLE_HEIGHT + SLIDER_TRACK_GAP + SLIDER_TRACK_HEIGHT),
+		BackgroundTransparency = 1,
+		LayoutOrder = self:_nextOrder(),
+		Parent = self.Content,
+	})
+	create("TextLabel", {
+		Name = "Label",
+		Size = UDim2.new(1, -SLIDER_VALUE_WIDTH, 0, TOGGLE_HEIGHT),
+		BackgroundTransparency = 1,
+		FontFace = TAB_FONT,
+		Text = text,
+		TextColor3 = THEME.ToggleText,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Interactable = false,
+		Parent = frame,
+	})
+	local valueLabel = create("TextLabel", {
+		Name = "Value",
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, CHECKBOX_NUDGE, 0, 0),
+		Size = UDim2.fromOffset(SLIDER_VALUE_WIDTH, TOGGLE_HEIGHT),
+		BackgroundTransparency = 1,
+		FontFace = TAB_FONT,
+		Text = "",
+		TextColor3 = THEME.SliderValue,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		Interactable = false,
+		Parent = frame,
+	})
+	local track = create("Frame", {
+		Name = "Track",
+		Position = UDim2.fromOffset(0, TOGGLE_HEIGHT + SLIDER_TRACK_GAP),
+		Size = UDim2.new(1, CHECKBOX_NUDGE, 0, SLIDER_TRACK_HEIGHT),
+		BackgroundColor3 = THEME.CheckboxWell,
+		BorderSizePixel = 0,
+		Interactable = false,
+		Parent = frame,
+	})
+	local fill = create("Frame", {
+		Name = "Fill",
+		Size = UDim2.fromScale(0, 1),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		Interactable = false,
+		Parent = track,
+	})
+	window:_accentGradient(create("UIGradient", { Rotation = 90, Parent = fill }))
+	-- taller than the track so it's easy to grab
+	local hitbox = create("Frame", {
+		Name = "Hitbox",
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 0, 0, TOGGLE_HEIGHT + SLIDER_TRACK_GAP + SLIDER_TRACK_HEIGHT / 2),
+		Size = UDim2.new(1, CHECKBOX_NUDGE, 0, SLIDER_TRACK_HEIGHT + 8),
+		BackgroundTransparency = 1,
+		Parent = frame,
+	})
+
+	local slider = setmetatable({
+		Text = text,
+		Value = options.Min,
+		Min = options.Min,
+		Max = options.Max,
+		Step = step,
+		Suffix = options.Suffix or "",
+		Callback = callback,
+		Frame = frame,
+		-- a step of 0.01 shows two decimals, 0.5 shows one, whole steps show none
+		_decimals = if step >= 1 then 0 else math.max(0, math.ceil(-math.log10(step) - 1e-9)),
+		_fill = fill,
+		_valueLabel = valueLabel,
+	}, Slider)
+
+	local dragging = false
+	-- runs on every mouse move while dragging, so it stays native
+	local setFromX = LVP_NO_VIRTUALIZE(function(x: number)
+		local alpha = math.clamp((x - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
+		slider:Set(slider.Min + alpha * (slider.Max - slider.Min))
+	end)
+
+	window:_track(frame.MouseEnter:Connect(function()
+		tween(track, HOVER_TWEEN, { BackgroundColor3 = THEME.CheckboxWellHover })
+	end))
+	window:_track(frame.MouseLeave:Connect(function()
+		if not dragging then
+			tween(track, HOVER_TWEEN, { BackgroundColor3 = THEME.CheckboxWell })
+		end
+	end))
+	window:_track(hitbox.InputBegan:Connect(function(input: InputObject)
+		if isClick(input) and not window:_blocked(hitbox) then
+			dragging = true
+			setFromX(input.Position.X)
+		end
+	end))
+	window:_track(UserInputService.InputChanged:Connect(function(input: InputObject)
+		if not dragging then
+			return
+		end
+		local inputType = input.UserInputType
+		if inputType == Enum.UserInputType.MouseMovement or inputType == Enum.UserInputType.Touch then
+			setFromX(input.Position.X)
+		end
+	end))
+	window:_track(UserInputService.InputEnded:Connect(function(input: InputObject)
+		if dragging and isClick(input) then
+			dragging = false
+			tween(track, HOVER_TWEEN, { BackgroundColor3 = THEME.CheckboxWell })
+		end
+	end))
+
+	slider:Set(options.Default or options.Min, true)
+	return slider
+end
+
+function Slider.Set(self: Slider, value: number, instant: boolean?)
+	-- snap to the step, measured from Min so odd ranges still land on clean values
+	local snapped = self.Min + math.round((value - self.Min) / self.Step) * self.Step
+	snapped = math.clamp(snapped, self.Min, self.Max)
+	local changed = snapped ~= self.Value
+	self.Value = snapped
+
+	self._valueLabel.Text = string.format(`%.{self._decimals}f%s`, snapped, self.Suffix)
+	local goal = UDim2.fromScale((snapped - self.Min) / (self.Max - self.Min), 1)
+	if instant then
+		self._fill.Size = goal
+	else
+		tween(self._fill, SLIDER_TWEEN, { Size = goal })
+	end
+	if changed and self.Callback then
+		task.spawn(self.Callback, snapped)
+	end
+end
+
+-- adds a gear just left of the checkbox that opens a small panel of extra options for this toggle.
+-- the panel works like a groupbox: AddToggle, AddSlider, AddDropdown and AddButton all work on it
+function Toggle.AddSettings(self: Toggle): Groupbox
+	local window = self.Window
+	local row = self.Row
+	-- the settings button: a gear icon that brightens on hover and turns while its panel is open
+	local gear = create("ImageLabel", {
+		Name = "Settings",
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, CHECKBOX_NUDGE - self:_claim(GEAR_SIZE), 0.5, 0),
+		Size = UDim2.fromOffset(GEAR_SIZE, GEAR_SIZE),
+		BackgroundTransparency = 1,
+		Image = GEAR_IMAGE,
+		ImageColor3 = THEME.GroupboxIcon,
+		Rotation = GEAR_ROTATION,
+		Parent = row,
+	})
+
+	local popup, content = newPopup(window, `{self.Text} settings`, SETTINGS_WIDTH, POPUP_PADDING, GROUPBOX_ITEM_GAP)
+	local settings = setmetatable({
+		Name = self.Text,
+		Frame = popup,
+		Content = content,
+		Collapsed = false,
+		Window = window,
+		_iconBar = nil :: any,
+		_contentHeight = 0,
+		_order = 0,
+	}, Groupbox)
+
+	local function setGear(active: boolean)
+		tween(gear, HOVER_TWEEN, { ImageColor3 = if active then THEME.GroupboxIconHover else THEME.GroupboxIcon })
+		-- six teeth, so a 60 degree turn lands back on the same silhouette
+		tween(gear, COLLAPSE_TWEEN, { Rotation = GEAR_ROTATION + if window:_isOpen(popup) then 60 else 0 })
+	end
+	window:_track(gear.MouseEnter:Connect(function()
+		self._overGear = true
+		setGear(true)
+	end))
+	window:_track(gear.MouseLeave:Connect(function()
+		self._overGear = false
+		setGear(window:_isOpen(popup))
+	end))
+	window:_track(gear.InputBegan:Connect(function(input: InputObject)
+		if not isClick(input) or window:_blocked(gear) then
+			return
+		end
+		if window:_isOpen(popup) then
+			window:_closePopups(0)
+			return
+		end
+		-- drops down under the row, right-aligned with the checkbox
+		local well = self._well
+		local position = Vector2.new(
+			well.AbsolutePosition.X + well.AbsoluteSize.X - SETTINGS_WIDTH,
+			row.AbsolutePosition.Y + row.AbsoluteSize.Y + POPUP_GAP
+		)
+		window:_openPopup(popup, gear, position, function()
+			setGear(self._overGear)
+		end)
+		setGear(true)
+	end))
+
+	return settings
+end
+
+-- a raised button face: shadow, gradient, top highlight. the text brightens on hover and the face
+-- dims while pressed; the callback fires on release over it, so dragging off cancels the press
+local function newButton(window: any, parent: Instance, text: string, callback: (() -> ())?): Frame
+	local body = create("Frame", {
+		Name = text,
+		Size = UDim2.new(1, 0, 0, BUTTON_HEIGHT),
+		BackgroundTransparency = 1,
+		Parent = parent,
+	})
+	create("Frame", {
+		Name = "Shadow",
+		Position = UDim2.fromOffset(0, 1),
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = THEME.RaisedShadow,
+		BackgroundTransparency = THEME.RaisedShadowTransparency,
+		BorderSizePixel = 0,
+		Interactable = false,
+		Parent = body,
+	})
+	local face = create("Frame", {
+		Name = "Face",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		Interactable = false,
+		Parent = body,
+	})
+	create("UIGradient", { Rotation = 90, Color = linear(THEME.RaisedTop, THEME.RaisedBottom), Parent = face })
+	create("Frame", {
+		Name = "Highlight",
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = THEME.RaisedHighlight,
+		BackgroundTransparency = THEME.RaisedHighlightTransparency,
+		BorderSizePixel = 0,
+		Interactable = false,
+		Parent = body,
+	})
+	local label = create("TextLabel", {
+		Name = "Label",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		FontFace = TAB_FONT,
+		Text = text,
+		TextColor3 = THEME.ButtonText,
+		TextSize = 12,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Interactable = false,
+		Parent = body,
+	})
+
+	local pressed = false
+	-- every press gets its own id, so a release only lifts the face for the press it belongs to
+	local pressId = 0
+	local pressedAt = 0
+	-- the face always eases down and back up, however fast the clicks come. a release that lands
+	-- before the press has finished easing down waits for it, so even a rapid tap shows the dip
+	local function lift(id: number)
+		task.delay(math.max(0, PRESS_TIME - (os.clock() - pressedAt)), function()
+			if pressId == id and not pressed then
+				tween(face, RELEASE_TWEEN, { BackgroundColor3 = Color3.new(1, 1, 1) })
+			end
+		end)
+	end
+	window:_track(body.MouseEnter:Connect(function()
+		tween(label, HOVER_TWEEN, { TextColor3 = THEME.ButtonTextHover })
+	end))
+	window:_track(body.MouseLeave:Connect(function()
+		tween(label, HOVER_TWEEN, { TextColor3 = THEME.ButtonText })
+		if pressed then
+			pressed = false
+			lift(pressId)
+		end
+	end))
+	window:_track(body.InputBegan:Connect(function(input: InputObject)
+		if isClick(input) and not window:_blocked(body) then
+			pressed = true
+			pressId += 1
+			pressedAt = os.clock()
+			tween(face, PRESS_TWEEN, { BackgroundColor3 = THEME.ButtonPressed })
+		end
+	end))
+	window:_track(body.InputEnded:Connect(function(input: InputObject)
+		if isClick(input) and pressed then
+			pressed = false
+			lift(pressId)
+			if callback then
+				task.spawn(callback)
+			end
+		end
+	end))
+	return body
+end
+
+-- a full-width raised button
+function Groupbox.AddButton(self: Groupbox, text: string, callback: (() -> ())?): Frame
+	local button = create("Frame", {
+		Name = text,
+		-- the extra pixel holds the shadow
+		Size = UDim2.new(1, 0, 0, BUTTON_HEIGHT + 1),
+		BackgroundTransparency = 1,
+		LayoutOrder = self:_nextOrder(),
+		Parent = self.Content,
+	})
+	-- reaches the checkbox column like sliders and dropdowns do
+	local body = newButton(self.Window, button, text, callback)
+	body.Size = UDim2.new(1, CHECKBOX_NUDGE, 0, BUTTON_HEIGHT)
+	return button
+end
+
+-- up to three buttons side by side, sharing the row evenly: { { Text = "a", Callback = fn }, ... }
+function Groupbox.AddButtons(self: Groupbox, buttons: { ButtonSpec }): Frame
+	local count = math.min(#buttons, 3)
+	local row = create("Frame", {
+		Name = "Buttons",
+		Size = UDim2.new(1, 0, 0, BUTTON_HEIGHT + 1),
+		BackgroundTransparency = 1,
+		LayoutOrder = self:_nextOrder(),
+		Parent = self.Content,
+	})
+	-- the row spans out to the checkbox column; each button takes an equal share minus the gaps
+	local spare = CHECKBOX_NUDGE - BUTTON_ROW_GAP * (count - 1)
+	for index = 1, count do
+		local spec = buttons[index]
+		local body = newButton(self.Window, row, spec.Text, spec.Callback)
+		local before = index - 1
+		body.Position = UDim2.new(before / count, math.round(before * (BUTTON_ROW_GAP + spare / count)), 0, 0)
+		body.Size = UDim2.new(1 / count, math.round(spare / count), 0, BUTTON_HEIGHT)
+	end
+	return row
+end
+
+-- a sunken box holding a TextBox: the mirror of the raised look, with a soft shadow along its inner
+-- top edge and a faint highlight along its bottom. while typing, a light underline grows out from
+-- the centre. returns the box, its well and the input
+local function newField(parent: Instance, inset: number): (Frame, Frame, TextBox)
+	local box = create("Frame", {
+		Name = "Box",
+		BackgroundColor3 = THEME.CheckboxWell,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		Parent = parent,
+	})
+	-- the well is the box itself; kept as a separate name so callers can tint it
+	local well = box
+	create("Frame", {
+		Name = "InnerShadow",
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = THEME.RaisedShadow,
+		BackgroundTransparency = THEME.RaisedShadowTransparency,
+		BorderSizePixel = 0,
+		Interactable = false,
+		ZIndex = 2,
+		Parent = box,
+	})
+	create("Frame", {
+		Name = "BottomHighlight",
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = THEME.RaisedHighlight,
+		BackgroundTransparency = 0.94,
+		BorderSizePixel = 0,
+		Interactable = false,
+		ZIndex = 2,
+		Parent = box,
+	})
+	create("Frame", {
+		Name = "Underline",
+		AnchorPoint = Vector2.new(0.5, 1),
+		Position = UDim2.fromScale(0.5, 1),
+		Size = UDim2.new(0, 0, 0, 1),
+		BackgroundColor3 = THEME.TextboxStrokeFocus,
+		BorderSizePixel = 0,
+		Interactable = false,
+		ZIndex = 3,
+		Parent = box,
+	})
+	local input = create("TextBox", {
+		Name = "Input",
+		Position = UDim2.fromOffset(inset, 0),
+		Size = UDim2.new(1, -inset * 2, 1, 0),
+		BackgroundTransparency = 1,
+		FontFace = TAB_FONT,
+		Text = "",
+		PlaceholderColor3 = THEME.TextboxPlaceholder,
+		TextColor3 = THEME.TextboxText,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ClearTextOnFocus = false,
+		ClipsDescendants = true,
+		ZIndex = 4,
+		Parent = box,
+	})
+	return box, well, input
+end
+
+-- the field lifts a shade while hovered; typing lights it further and draws the underline
+local function trackField(window: any, box: Frame, well: Frame, input: TextBox)
+	local underline = box:FindFirstChild("Underline") :: Frame
+	local focused, hovering = false, false
+	local function refresh()
+		tween(well, HOVER_TWEEN, {
+			BackgroundColor3 = if focused then THEME.TextboxFocusWell elseif hovering then THEME.CheckboxWellHover else THEME.CheckboxWell,
+		})
+		tween(underline, COLLAPSE_TWEEN, { Size = UDim2.new(if focused then 1 else 0, 0, 0, 1) })
+	end
+	window:_track(box.MouseEnter:Connect(function()
+		hovering = true
+		refresh()
+	end))
+	window:_track(box.MouseLeave:Connect(function()
+		hovering = false
+		refresh()
+	end))
+	window:_track(input.Focused:Connect(function()
+		focused = true
+		refresh()
+	end))
+	window:_track(input.FocusLost:Connect(function()
+		focused = false
+		refresh()
+	end))
+end
+
+-- :name: shortcodes typed into text fields turn into emoji, for keyboards without an emoji picker
+local EMOJI_CODES: { [string]: string } = {
+	fire = "🔥", skull = "💀", heart = "❤️", star = "⭐", sparkles = "✨", crown = "👑",
+	smile = "😀", joy = "😂", cool = "😎", wink = "😉", cry = "😢", angry = "😠",
+	thumbsup = "👍", ok = "👌", wave = "👋", eyes = "👀", check = "✅", x = "❌",
+	warning = "⚠️", lock = "🔒", key = "🔑", gem = "💎", zap = "⚡", target = "🎯",
+	ghost = "👻", rocket = "🚀", moon = "🌙", sun = "☀️", snow = "❄️", hundred = "💯",
+}
+
+local function expandEmoji(text: string): string
+	return (text:gsub(":(%w+):", function(name: string)
+		return EMOJI_CODES[name:lower()]
+	end))
+end
+
+-- a text field: label on top, a recessed box underneath. the callback runs when typing ends
+function Groupbox.AddTextbox(self: Groupbox, text: string, options: TextboxOptions?, callback: ((string) -> ())?): Textbox
+	local window = self.Window
+	local frame = create("Frame", {
+		Name = text,
+		Size = UDim2.new(1, 0, 0, TOGGLE_HEIGHT + SLIDER_TRACK_GAP + TEXTBOX_HEIGHT),
+		BackgroundTransparency = 1,
+		LayoutOrder = self:_nextOrder(),
+		Parent = self.Content,
+	})
+	create("TextLabel", {
+		Name = "Label",
+		Size = UDim2.new(1, 0, 0, TOGGLE_HEIGHT),
+		BackgroundTransparency = 1,
+		FontFace = TAB_FONT,
+		Text = text,
+		TextColor3 = THEME.ToggleText,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Interactable = false,
+		Parent = frame,
+	})
+	local box, well, input = newField(frame, DROPDOWN_TEXT_INSET)
+	box.Position = UDim2.fromOffset(0, TOGGLE_HEIGHT + SLIDER_TRACK_GAP)
+	box.Size = UDim2.new(1, CHECKBOX_NUDGE, 0, TEXTBOX_HEIGHT)
+	input.Text = options and options.Default or ""
+	input.PlaceholderText = options and options.Placeholder or ""
+	input.TextTruncate = Enum.TextTruncate.AtEnd
+	trackField(window, box, well, input)
+
+	local textbox = setmetatable({
+		Text = text,
+		Value = input.Text,
+		Callback = callback,
+		Frame = frame,
+		_input = input,
+	}, Textbox)
+	window:_track(input.FocusLost:Connect(function()
+		textbox:Set(expandEmoji(input.Text))
+	end))
+	return textbox
+end
+
+function Textbox.Set(self: Textbox, value: string)
+	self._input.Text = value
+	if self.Value == value then
+		return
+	end
+	self.Value = value
+	if self.Callback then
+		task.spawn(self.Callback, value)
+	end
+end
+
+-- a toggle indented under this one, with a guide line down its left. child toggles only show
+-- while their parent is on, folding away smoothly when it's switched off
+function Toggle.AddChild(self: Toggle, text: string, default: boolean?, callback: ((boolean) -> ())?): Toggle
+	if not self._children then
+		local holder = create("Frame", {
+			Name = `{self.Text} children`,
+			Size = UDim2.new(1, CHECKBOX_NUDGE, 0, 0),
+			BackgroundTransparency = 1,
+			ClipsDescendants = true,
+			Visible = false,
+			-- the odd order kept free right after the parent row
+			LayoutOrder = self.Row.LayoutOrder + 1,
+			Parent = self.Row.Parent,
+		})
+		local inner = create("Frame", {
+			Name = "Content",
+			Size = UDim2.fromScale(1, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1,
+			Parent = holder,
+		})
+		-- the holder clips while folding, so it reaches past the row by the checkbox nudge
+		create("UIPadding", {
+			PaddingLeft = UDim.new(0, CHILD_INDENT),
+			PaddingRight = UDim.new(0, CHECKBOX_NUDGE),
+			Parent = inner,
+		})
+		create("UIListLayout", {
+			SortOrder = Enum.SortOrder.LayoutOrder,
+			Padding = UDim.new(0, GROUPBOX_ITEM_GAP),
+			Parent = inner,
+		})
+		create("Frame", {
+			Name = "Guide",
+			Position = UDim2.fromOffset(3, 2),
+			Size = UDim2.new(0, 1, 1, -4),
+			BackgroundColor3 = THEME.ChildGuide,
+			BorderSizePixel = 0,
+			Interactable = false,
+			Parent = holder,
+		})
+		self._childHolder = holder
+		self._childInner = inner
+		self._children = setmetatable({
+			Name = `{self.Text} children`,
+			Frame = holder,
+			Content = inner,
+			Collapsed = false,
+			Window = self.Window,
+			_iconBar = nil :: any,
+			_contentHeight = 0,
+			_order = 0,
+		}, Groupbox)
+		self.Window:_track(inner:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+			if self.Value then
+				holder.Size = UDim2.new(1, CHECKBOX_NUDGE, 0, inner.AbsoluteSize.Y)
+			end
+		end))
+	end
+	local child = self._children:AddToggle(text, default, callback)
+	self:_showChildren(self.Value, true)
+	return child
+end
+
+function Toggle._showChildren(self: Toggle, open: boolean, instant: boolean?)
+	local holder, inner = self._childHolder :: Frame, self._childInner :: Frame
+	if open then
+		-- shown first so the list makes room for it, then it unfolds
+		holder.Visible = true
+		local goal = UDim2.new(1, CHECKBOX_NUDGE, 0, inner.AbsoluteSize.Y)
+		if instant then
+			holder.Size = goal
+		else
+			tween(holder, COLLAPSE_TWEEN, { Size = goal })
+		end
+	elseif instant then
+		holder.Size = UDim2.new(1, CHECKBOX_NUDGE, 0, 0)
+		holder.Visible = false
+	else
+		local fold = TweenService:Create(holder, COLLAPSE_TWEEN, { Size = UDim2.new(1, CHECKBOX_NUDGE, 0, 0) })
+		fold.Completed:Connect(function(state)
+			-- hidden once folded so it stops taking a list gap; skipped if switched back on meanwhile
+			if state == Enum.PlaybackState.Completed and not self.Value then
+				holder.Visible = false
+			end
+		end)
+		fold:Play()
+	end
+end
+
+-- a 1px dark outline drawn just outside a picker area
+local function outline(gui: GuiObject)
+	create("UIStroke", {
+		Color = THEME.PickerOutline,
+		Thickness = 1,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		Parent = gui,
+	})
+end
+
+-- the checkerboard behind see-through colours
+local function checker(parent: Instance, zIndex: number): ImageLabel
+	return create("ImageLabel", {
+		Name = "Checker",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Image = CHECKER_IMAGE,
+		ScaleType = Enum.ScaleType.Tile,
+		TileSize = UDim2.fromOffset(CHECKER_TILE, CHECKER_TILE),
+		ZIndex = zIndex,
+		Interactable = false,
+		Parent = parent,
+	})
+end
+
+-- a round dot image
+local function dot(parent: Instance, size: number, color: Color3, zIndex: number): ImageLabel
+	return create("ImageLabel", {
+		Name = "Dot",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(size, size),
+		BackgroundTransparency = 1,
+		Image = DOT_IMAGE,
+		ImageColor3 = color,
+		ZIndex = zIndex,
+		Interactable = false,
+		Parent = parent,
+	})
+end
+
+-- a white line with a dark edge across a picker bar
+local function barHandle(parent: Instance): Frame
+	local handle = create("Frame", {
+		Name = "Handle",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Size = UDim2.fromOffset(PICKER_BAR_WIDTH + 4, 4),
+		BackgroundColor3 = THEME.PickerOutline,
+		BorderSizePixel = 0,
+		ZIndex = 5,
+		Interactable = false,
+		Parent = parent,
+	})
+	create("Frame", {
+		Name = "Line",
+		Position = UDim2.fromOffset(1, 1),
+		Size = UDim2.new(1, -2, 1, -2),
+		BackgroundColor3 = THEME.PickerCursor,
+		BorderSizePixel = 0,
+		ZIndex = 6,
+		Interactable = false,
+		Parent = handle,
+	})
+	return handle
+end
+
+-- builds a colour swatch inside a row, `right` pixels in from the checkbox column. left click opens
+-- the picker: a saturation/value square, a hue bar and an alpha bar, with a hex field underneath.
+-- right click opens copy / paste. onHover tells a toggle row to ignore clicks on the swatch
+local function attachColorPicker(
+	window: any,
+	row: Frame,
+	text: string,
+	options: ColorPickerOptions?,
+	callback: ((Color3, number) -> ())?,
+	right: number,
+	width: number,
+	onHover: ((boolean) -> ())?
+): ColorPicker
+	local swatch = create("Frame", {
+		Name = "Swatch",
+		AnchorPoint = Vector2.new(1, 0),
+		-- one pixel past the checkbox column, so the swatch lines up with the checkbox's outer edge.
+		-- the top stays where a 15px swatch's would be; the missing pixel comes off the bottom
+		Position = UDim2.new(1, CHECKBOX_NUDGE + 1 - right, 0.5, -(SWATCH_HEIGHT + 1) / 2),
+		Size = UDim2.fromOffset(width, SWATCH_HEIGHT),
+		BackgroundColor3 = THEME.PickerOutline,
+		BorderSizePixel = 0,
+		Parent = row,
+	})
+	local swatchInner = create("Frame", {
+		Name = "Inner",
+		Position = UDim2.fromOffset(1, 1),
+		Size = UDim2.new(1, -2, 1, -2),
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+		Interactable = false,
+		Parent = swatch,
+	})
+	checker(swatchInner, 1)
+	local swatchColor = create("Frame", {
+		Name = "Color",
+		Size = UDim2.fromScale(1, 1),
+		BorderSizePixel = 0,
+		ZIndex = 2,
+		Interactable = false,
+		Parent = swatchInner,
+	})
+	-- a faint highlight so dark colours still read as a raised chip
+	create("Frame", {
+		Name = "Highlight",
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = THEME.RaisedHighlight,
+		BackgroundTransparency = 0.8,
+		BorderSizePixel = 0,
+		ZIndex = 3,
+		Interactable = false,
+		Parent = swatchInner,
+	})
+
+	-- the picker window
+	local popup, content = newPopup(window, `{text} picker`, PICKER_WIDTH, POPUP_PADDING, PICKER_GAP)
+	raisePopup(popup)
+	local areas = create("Frame", {
+		Name = "Areas",
+		Size = UDim2.new(1, 0, 0, PICKER_SV_SIZE),
+		BackgroundTransparency = 1,
+		LayoutOrder = 1,
+		Parent = content,
+	})
+
+	-- saturation runs left to right (white fading out), value top to bottom (black fading in)
+	local sv = create("Frame", {
+		Name = "SaturationValue",
+		Size = UDim2.fromOffset(PICKER_SV_SIZE, PICKER_SV_SIZE),
+		BorderSizePixel = 0,
+		Parent = areas,
+	})
+	outline(sv)
+	local white = create("Frame", {
+		Name = "White",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		ZIndex = 2,
+		Interactable = false,
+		Parent = sv,
+	})
+	create("UIGradient", { Transparency = NumberSequence.new(0, 1), Parent = white })
+	local black = create("Frame", {
+		Name = "Black",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.new(0, 0, 0),
+		BorderSizePixel = 0,
+		ZIndex = 3,
+		Interactable = false,
+		Parent = sv,
+	})
+	create("UIGradient", { Rotation = 90, Transparency = NumberSequence.new(1, 0), Parent = black })
+	-- a white ring with a dark edge around the picked colour, readable on anything
+	local svCursor = dot(sv, 12, THEME.PickerOutline, 4)
+	dot(svCursor, 10, THEME.PickerCursor, 5)
+	local svCenter = dot(svCursor, 6, Color3.new(1, 1, 1), 6)
+
+	-- hue: six bands, each a two-keypoint gradient (see linear) so it stays smooth
+	local hueBar = create("Frame", {
+		Name = "Hue",
+		Position = UDim2.fromOffset(PICKER_SV_SIZE + PICKER_GAP, 0),
+		Size = UDim2.fromOffset(PICKER_BAR_WIDTH, PICKER_SV_SIZE),
+		BackgroundTransparency = 1,
+		Parent = areas,
+	})
+	outline(hueBar)
+	for band = 0, 5 do
+		local segment = create("Frame", {
+			Name = `Band{band + 1}`,
+			Position = UDim2.fromScale(0, band / 6),
+			Size = UDim2.fromScale(1, 1 / 6),
+			BackgroundColor3 = Color3.new(1, 1, 1),
+			BorderSizePixel = 0,
+			Interactable = false,
+			Parent = hueBar,
+		})
+		create("UIGradient", {
+			Rotation = 90,
+			Color = linear(Color3.fromHSV(band / 6, 1, 1), Color3.fromHSV((band + 1) / 6 % 1, 1, 1)),
+			Parent = segment,
+		})
+	end
+
+	-- alpha: the colour fading from solid at the top to clear at the bottom, over the checkerboard
+	local alphaBar = create("Frame", {
+		Name = "Alpha",
+		Position = UDim2.fromOffset(PICKER_SV_SIZE + PICKER_GAP * 2 + PICKER_BAR_WIDTH, 0),
+		Size = UDim2.fromOffset(PICKER_BAR_WIDTH, PICKER_SV_SIZE),
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+		Parent = areas,
+	})
+	outline(alphaBar)
+	checker(alphaBar, 1)
+	local alphaFill = create("Frame", {
+		Name = "Fill",
+		Size = UDim2.fromScale(1, 1),
+		BorderSizePixel = 0,
+		ZIndex = 2,
+		Interactable = false,
+		Parent = alphaBar,
+	})
+	create("UIGradient", { Rotation = 90, Transparency = NumberSequence.new(0, 1), Parent = alphaFill })
+
+	-- handles live on the areas frame so they can poke out past their bars
+	local hueHandle = barHandle(areas)
+	local alphaHandle = barHandle(areas)
+	local hueX = PICKER_SV_SIZE + PICKER_GAP + PICKER_BAR_WIDTH / 2
+	local alphaX = hueX + PICKER_GAP + PICKER_BAR_WIDTH
+
+	-- hex field and alpha readout
+	local footer = create("Frame", {
+		Name = "Footer",
+		Size = UDim2.new(1, 0, 0, TEXTBOX_HEIGHT),
+		BackgroundTransparency = 1,
+		LayoutOrder = 2,
+		Parent = content,
+	})
+	local hexBox, hexWell, hexInput = newField(footer, DROPDOWN_TEXT_INSET)
+	hexBox.Size = UDim2.new(1, -(PICKER_GAP + PICKER_ALPHA_WIDTH), 1, 0)
+	trackField(window, hexBox, hexWell, hexInput)
+	local alphaLabel = create("TextLabel", {
+		Name = "AlphaValue",
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.fromScale(1, 0),
+		Size = UDim2.new(0, PICKER_ALPHA_WIDTH, 1, 0),
+		BackgroundTransparency = 1,
+		FontFace = TAB_FONT,
+		Text = "",
+		TextColor3 = THEME.SliderValue,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		Interactable = false,
+		Parent = footer,
+	})
+
+	local picker = setmetatable({
+		Text = text,
+		Value = Color3.new(1, 1, 1),
+		Transparency = 0,
+		Callback = callback,
+		Frame = row,
+		_hue = 0,
+		_sat = 0,
+		_val = 1,
+		_paint = nil :: any,
+	}, ColorPicker)
+
+	-- redraws every part of the picker and the swatch from the current hue/sat/val/alpha
+	picker._paint = LVP_NO_VIRTUALIZE(function()
+		local hue, sat, val, alpha = picker._hue, picker._sat, picker._val, picker.Transparency
+		local color = Color3.fromHSV(hue, sat, val)
+		sv.BackgroundColor3 = Color3.fromHSV(hue, 1, 1)
+		svCursor.Position = UDim2.fromScale(sat, 1 - val)
+		svCenter.ImageColor3 = color
+		hueHandle.Position = UDim2.new(0, hueX, hue, 0)
+		alphaHandle.Position = UDim2.new(0, alphaX, alpha, 0)
+		alphaFill.BackgroundColor3 = color
+		swatchColor.BackgroundColor3 = color
+		swatchColor.BackgroundTransparency = alpha
+		if not hexInput:IsFocused() then
+			hexInput.Text = `#{color:ToHex():upper()}`
+		end
+		alphaLabel.Text = `{math.round((1 - alpha) * 100)}%`
+	end)
+
+	local function changed()
+		picker.Value = Color3.fromHSV(picker._hue, picker._sat, picker._val)
+		picker._paint()
+		if picker.Callback then
+			task.spawn(picker.Callback, picker.Value, picker.Transparency)
+		end
+	end
+
+	-- which area the mouse is dragging, if any
+	local dragging: string? = nil
+	-- runs on every mouse move while dragging, so it stays native
+	local drag = LVP_NO_VIRTUALIZE(function()
+		local mouse = window:_mouse()
+		if dragging == "sv" then
+			picker._sat = math.clamp((mouse.X - sv.AbsolutePosition.X) / sv.AbsoluteSize.X, 0, 1)
+			picker._val = 1 - math.clamp((mouse.Y - sv.AbsolutePosition.Y) / sv.AbsoluteSize.Y, 0, 1)
+		elseif dragging == "hue" then
+			-- capped just under 1 so the bottom of the bar stays red rather than wrapping to the top
+			picker._hue = math.clamp((mouse.Y - hueBar.AbsolutePosition.Y) / hueBar.AbsoluteSize.Y, 0, 0.9999)
+		elseif dragging == "alpha" then
+			picker.Transparency = math.clamp((mouse.Y - alphaBar.AbsolutePosition.Y) / alphaBar.AbsoluteSize.Y, 0, 1)
+		end
+		changed()
+	end)
+	local function grab(area: Frame, mode: string)
+		window:_track(area.InputBegan:Connect(function(input: InputObject)
+			if isClick(input) and not window:_blocked(area) then
+				dragging = mode
+				drag()
+			end
+		end))
+	end
+	grab(sv, "sv")
+	grab(hueBar, "hue")
+	grab(alphaBar, "alpha")
+	window:_track(UserInputService.InputChanged:Connect(function(input: InputObject)
+		if not dragging then
+			return
+		end
+		local inputType = input.UserInputType
+		if inputType == Enum.UserInputType.MouseMovement or inputType == Enum.UserInputType.Touch then
+			drag()
+		end
+	end))
+	window:_track(UserInputService.InputEnded:Connect(function(input: InputObject)
+		if isClick(input) then
+			dragging = nil
+		end
+	end))
+
+	window:_track(hexInput.FocusLost:Connect(function()
+		local ok, color = pcall(Color3.fromHex, (hexInput.Text:gsub("#", "")))
+		if ok then
+			picker:Set(color, picker.Transparency)
+		else
+			picker._paint()
+		end
+	end))
+
+	-- right-click menu: copy and paste stacked in a small raised window
+	local menu, menuContent = newPopup(window, `{text} menu`, CONTEXT_WIDTH, 4, 4)
+	raisePopup(menu)
+	local copyButton = newButton(window, menuContent, "copy", function()
+		genv.UILibraryColorClipboard = { Color = picker.Value, Transparency = picker.Transparency }
+		if setclipboard then
+			pcall(setclipboard, `#{picker.Value:ToHex():upper()}`)
+		end
+		window:_closePopup(menu)
+	end)
+	copyButton.LayoutOrder = 1
+	local pasteButton = newButton(window, menuContent, "paste", function()
+		local copied = genv.UILibraryColorClipboard
+		if copied then
+			picker:Set(copied.Color, copied.Transparency)
+		end
+		window:_closePopup(menu)
+	end)
+	pasteButton.LayoutOrder = 2
+
+	if onHover then
+		window:_track(swatch.MouseEnter:Connect(function()
+			onHover(true)
+		end))
+		window:_track(swatch.MouseLeave:Connect(function()
+			onHover(false)
+		end))
+	end
+	window:_track(swatch.InputBegan:Connect(function(input: InputObject)
+		local rightClick = input.UserInputType == Enum.UserInputType.MouseButton2
+		if (not rightClick and not isClick(input)) or window:_blocked(swatch) then
+			return
+		end
+		local target = if rightClick then menu else popup
+		if window:_isOpen(target) then
+			window:_closePopup(target)
+			return
+		end
+		local position
+		if rightClick then
+			-- opens at the mouse, like a context menu
+			position = window:_mouse()
+		else
+			-- drops down under the row, right-aligned with the swatch
+			position = Vector2.new(
+				swatch.AbsolutePosition.X + swatch.AbsoluteSize.X - PICKER_WIDTH,
+				row.AbsolutePosition.Y + row.AbsoluteSize.Y + POPUP_GAP
+			)
+		end
+		window:_openPopup(target, swatch, position)
+	end))
+	-- right clicks elsewhere close the menu too; the window's own check only watches left clicks
+	window:_track(UserInputService.InputBegan:Connect(function(input: InputObject)
+		if
+			input.UserInputType == Enum.UserInputType.MouseButton2
+			and window:_isOpen(menu)
+			and not window:_mouseOver(menu)
+			and not window:_mouseOver(swatch)
+		then
+			window:_closePopup(menu)
+		end
+	end))
+
+	picker:Set(options and options.Default or Color3.new(1, 1, 1), options and options.Transparency or 0, true)
+	return picker
+end
+
+-- a row with a label on the left and a colour swatch on the right
+function Groupbox.AddColorPicker(self: Groupbox, text: string, options: ColorPickerOptions?, callback: ((Color3, number) -> ())?): ColorPicker
+	local row = create("Frame", {
+		Name = text,
+		Size = UDim2.new(1, 0, 0, TOGGLE_HEIGHT),
+		BackgroundTransparency = 1,
+		LayoutOrder = self:_nextOrder(),
+		Parent = self.Content,
+	})
+	create("TextLabel", {
+		Name = "Label",
+		Size = UDim2.new(1, -(SWATCH_WIDTH + 8 - CHECKBOX_NUDGE), 1, 0),
+		BackgroundTransparency = 1,
+		FontFace = TAB_FONT,
+		Text = text,
+		TextColor3 = THEME.ToggleText,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Interactable = false,
+		Parent = row,
+	})
+	return attachColorPicker(self.Window, row, text, options, callback, 0, SWATCH_WIDTH)
+end
+
+-- reserves `width` pixels on a toggle row, right to left from the checkbox, and returns the
+-- inset to place the new piece at. the label shrinks to stay clear of everything placed
+function Toggle._claim(self: Toggle, width: number): number
+	local inset = self._inset
+	self._inset += width + GEAR_GAP
+	self._label.Size = UDim2.new(1, -(self._inset + 2 - CHECKBOX_NUDGE), 1, 0)
+	return inset
+end
+
+-- a colour swatch on the toggle's own row, left of the checkbox (and its settings button).
+-- up to TOGGLE_SWATCH_LIMIT fit on one row; clicking a swatch never flips the toggle
+function Toggle.AddColorPicker(self: Toggle, options: ColorPickerOptions?, callback: ((Color3, number) -> ())?): ColorPicker?
+	if self._swatches >= TOGGLE_SWATCH_LIMIT then
+		warn(`[UILibrary] {self.Text}: a toggle row holds at most {TOGGLE_SWATCH_LIMIT} colour pickers`)
+		return nil
+	end
+	self._swatches += 1
+	local inset = self:_claim(TOGGLE_SWATCH_WIDTH)
+	return attachColorPicker(self.Window, self.Row, `{self.Text} {self._swatches}`, options, callback, inset, TOGGLE_SWATCH_WIDTH, function(over)
+		self._overGear = over
+	end)
+end
+
+function ColorPicker.Set(self: ColorPicker, color: Color3, transparency: number?, instant: boolean?)
+	local hue, sat, val = color:ToHSV()
+	-- greys have no hue of their own; the hue bar stays where it was
+	if sat > 0 and val > 0 then
+		self._hue = hue
+	end
+	self._sat, self._val = sat, val
+	self.Value = color
+	self.Transparency = math.clamp(transparency or self.Transparency, 0, 1)
+	self._paint()
+	if not instant and self.Callback then
+		task.spawn(self.Callback, self.Value, self.Transparency)
+	end
+end
+
+-- a dropdown: label on top, then a recessed box with the current value and a +/- segment on its
+-- right. clicking the box drops a list of the values below it and folds the + into a -
+function Groupbox.AddDropdown(self: Groupbox, text: string, options: DropdownOptions, callback: ((any) -> ())?): Dropdown
+	local window = self.Window
+	local frame = create("Frame", {
+		Name = text,
+		Size = UDim2.new(1, 0, 0, TOGGLE_HEIGHT + SLIDER_TRACK_GAP + DROPDOWN_HEIGHT),
+		BackgroundTransparency = 1,
+		LayoutOrder = self:_nextOrder(),
+		Parent = self.Content,
+	})
+	create("TextLabel", {
+		Name = "Label",
+		Size = UDim2.new(1, 0, 0, TOGGLE_HEIGHT),
+		BackgroundTransparency = 1,
+		FontFace = TAB_FONT,
+		Text = text,
+		TextColor3 = THEME.ToggleText,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Interactable = false,
+		Parent = frame,
+	})
+	-- raised like a button: shadow, gradient face, top highlight
+	local box = create("Frame", {
+		Name = "Box",
+		Position = UDim2.fromOffset(0, TOGGLE_HEIGHT + SLIDER_TRACK_GAP),
+		Size = UDim2.new(1, CHECKBOX_NUDGE, 0, DROPDOWN_HEIGHT),
+		BackgroundTransparency = 1,
+		Parent = frame,
+	})
+	create("Frame", {
+		Name = "Shadow",
+		Position = UDim2.fromOffset(0, 1),
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = THEME.RaisedShadow,
+		BackgroundTransparency = THEME.RaisedShadowTransparency,
+		BorderSizePixel = 0,
+		Interactable = false,
+		Parent = box,
+	})
+	local face = create("Frame", {
+		Name = "Face",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		Interactable = false,
+		Parent = box,
+	})
+	create("UIGradient", { Rotation = 90, Color = linear(THEME.RaisedTop, THEME.RaisedBottom), Parent = face })
+	create("Frame", {
+		Name = "Highlight",
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = THEME.RaisedHighlight,
+		BackgroundTransparency = THEME.RaisedHighlightTransparency,
+		BorderSizePixel = 0,
+		Interactable = false,
+		Parent = box,
+	})
+	-- the value sits in a clipped strip that stops short of the divider. text too long for it
+	-- scrolls left to show its end, pauses, fades out and fades back in at the start, on a loop
+	local valueClip = create("Frame", {
+		Name = "ValueClip",
+		Position = UDim2.fromOffset(DROPDOWN_TEXT_INSET, 0),
+		Size = UDim2.new(1, -(DROPDOWN_TEXT_INSET * 2 + DROPDOWN_HEIGHT), 1, 0),
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+		Interactable = false,
+		Parent = box,
+	})
+	local valueLabel = create("TextLabel", {
+		Name = "Value",
+		Size = UDim2.fromScale(0, 1),
+		AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundTransparency = 1,
+		FontFace = TAB_FONT,
+		Text = "",
+		TextColor3 = THEME.ButtonText,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Interactable = false,
+		Parent = valueClip,
+	})
+	-- each restart bumps the run id, so an older loop notices and stops
+	local marqueeRun = 0
+	local function marquee()
+		marqueeRun += 1
+		local run = marqueeRun
+		valueLabel.Position = UDim2.fromOffset(0, 0)
+		valueLabel.TextTransparency = 0
+		task.spawn(function()
+			local function play(info: TweenInfo, goal: { [string]: any }): boolean
+				local active = TweenService:Create(valueLabel, info, goal)
+				active:Play()
+				active.Completed:Wait()
+				return run == marqueeRun
+			end
+			while run == marqueeRun and valueLabel.Parent do
+				local overflow = valueLabel.TextBounds.X - valueClip.AbsoluteSize.X
+				if overflow <= 0 then
+					return
+				end
+				task.wait(MARQUEE_PAUSE)
+				if run ~= marqueeRun then
+					return
+				end
+				local scroll = TweenInfo.new(overflow / MARQUEE_SPEED, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
+				if not play(scroll, { Position = UDim2.fromOffset(-math.ceil(overflow), 0) }) then
+					return
+				end
+				task.wait(MARQUEE_PAUSE)
+				if run ~= marqueeRun or not play(MARQUEE_FADE, { TextTransparency = 1 }) then
+					return
+				end
+				valueLabel.Position = UDim2.fromOffset(0, 0)
+				if not play(MARQUEE_FADE, { TextTransparency = 0 }) then
+					return
+				end
+			end
+		end)
+	end
+	window:_track(valueLabel:GetPropertyChangedSignal("TextBounds"):Connect(marquee))
+	window:_track(valueClip:GetPropertyChangedSignal("AbsoluteSize"):Connect(marquee))
+	-- a square segment on the right, split off by a 1px divider, holds the +/-
+	create("Frame", {
+		Name = "Divider",
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -DROPDOWN_HEIGHT, 0, 3),
+		Size = UDim2.new(0, 1, 1, -6),
+		BackgroundColor3 = THEME.RaisedShadow,
+		BackgroundTransparency = THEME.RaisedShadowTransparency,
+		BorderSizePixel = 0,
+		Interactable = false,
+		Parent = box,
+	})
+	local icon = create("Frame", {
+		Name = "Icon",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(1, -DROPDOWN_HEIGHT / 2, 0.5, 0),
+		Size = UDim2.fromOffset(DROPDOWN_ICON_SIZE, DROPDOWN_ICON_SIZE),
+		BackgroundTransparency = 1,
+		Interactable = false,
+		Parent = box,
+	})
+	local horizontal = create("Frame", {
+		Name = "Horizontal",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(DROPDOWN_ICON_SIZE, ICON_THICKNESS),
+		BackgroundColor3 = THEME.GroupboxIcon,
+		BorderSizePixel = 0,
+		Parent = icon,
+	})
+	local vertical = create("Frame", {
+		Name = "Vertical",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(ICON_THICKNESS, DROPDOWN_ICON_SIZE),
+		BackgroundColor3 = THEME.GroupboxIcon,
+		BorderSizePixel = 0,
+		Parent = icon,
+	})
+
+	-- the list unfolds straight down from under the box, faced like a button. it shows up to
+	-- DROPDOWN_VISIBLE options and scrolls through the rest
+	local shown = math.min(#options.Values, DROPDOWN_VISIBLE)
+	local listHeight = shown * DROPDOWN_OPTION_HEIGHT
+	local list = create("Frame", {
+		Name = `{text} options`,
+		Size = UDim2.fromOffset(0, 0),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		Visible = false,
+		Parent = window.Overlay,
+	})
+	create("UIGradient", { Rotation = 90, Color = linear(THEME.RaisedTop, THEME.RaisedBottom), Parent = list })
+	sinkInput(list)
+	-- a hairline shadow where the list meets the box, so the two read as separate faces
+	create("Frame", {
+		Name = "Seam",
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = THEME.RaisedShadow,
+		BackgroundTransparency = THEME.RaisedShadowTransparency,
+		BorderSizePixel = 0,
+		Interactable = false,
+		ZIndex = 3,
+		Parent = list,
+	})
+	local scroller = create("ScrollingFrame", {
+		Name = "Scroller",
+		Size = UDim2.new(1, 0, 0, listHeight),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		CanvasSize = UDim2.fromOffset(0, #options.Values * DROPDOWN_OPTION_HEIGHT),
+		ScrollBarThickness = if #options.Values > DROPDOWN_VISIBLE then 2 else 0,
+		ScrollBarImageColor3 = THEME.GroupboxIcon,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		VerticalScrollBarInset = Enum.ScrollBarInset.None,
+		ElasticBehavior = Enum.ElasticBehavior.Never,
+		ZIndex = 2,
+		Parent = list,
+	})
+	create("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Parent = scroller })
+
+	local dropdown = setmetatable({
+		Text = text,
+		Value = if options.Multi then {} else "",
+		Values = options.Values,
+		Multi = options.Multi == true,
+		Callback = callback,
+		Frame = frame,
+		_valueLabel = valueLabel,
+		_options = {},
+	}, Dropdown)
+
+	local hovering = false
+	local function refresh()
+		local open = window:_isOpen(list)
+		local lit = open or hovering
+		tween(valueLabel, HOVER_TWEEN, { TextColor3 = if lit then THEME.ButtonTextHover else THEME.ButtonText })
+		local iconColor = if lit then THEME.GroupboxIconHover else THEME.GroupboxIcon
+		tween(horizontal, HOVER_TWEEN, { BackgroundColor3 = iconColor })
+		tween(vertical, HOVER_TWEEN, { BackgroundColor3 = iconColor })
+		-- the vertical bar folds away while open, leaving a -
+		tween(vertical, COLLAPSE_TWEEN, { Size = UDim2.fromOffset(ICON_THICKNESS, if open then 0 else DROPDOWN_ICON_SIZE) })
+		-- closing folds the list back up into the box instead of vanishing; it's hidden once folded
+		-- unless it was reopened meanwhile
+		if not open and list.Size.Y.Offset > 0 then
+			list.Visible = true
+			local fold = TweenService:Create(list, COLLAPSE_TWEEN, { Size = UDim2.fromOffset(list.Size.X.Offset, 0) })
+			fold.Completed:Connect(function(state)
+				if state == Enum.PlaybackState.Completed and not window:_isOpen(list) then
+					list.Visible = false
+				end
+			end)
+			fold:Play()
+		end
+	end
+
+	for index, value in options.Values do
+		local row = create("Frame", {
+			Name = value,
+			Size = UDim2.new(1, 0, 0, DROPDOWN_OPTION_HEIGHT),
+			BackgroundColor3 = THEME.RaisedHighlight,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			LayoutOrder = index,
+			ZIndex = 2,
+			Parent = scroller,
+		})
+		local label = create("TextLabel", {
+			Name = "Label",
+			Position = UDim2.fromOffset(DROPDOWN_TEXT_INSET, 0),
+			Size = UDim2.new(1, -DROPDOWN_TEXT_INSET * 2, 1, 0),
+			BackgroundTransparency = 1,
+			FontFace = TAB_FONT,
+			Text = value,
+			TextColor3 = THEME.OptionIdle,
+			TextSize = 12,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			Interactable = false,
+			ZIndex = 3,
+			Parent = row,
+		})
+		local option = { Row = row, Label = label }
+		dropdown._options[value] = option
+
+		-- hovering lifts the row with a faint wash and brightens its text, like a button
+		window:_track(row.MouseEnter:Connect(function()
+			tween(row, HOVER_TWEEN, { BackgroundTransparency = 0.95 })
+			if not dropdown:_isChosen(value) then
+				tween(label, HOVER_TWEEN, { TextColor3 = THEME.OptionHover })
+			end
+		end))
+		window:_track(row.MouseLeave:Connect(function()
+			tween(row, HOVER_TWEEN, { BackgroundTransparency = 1 })
+			if not dropdown:_isChosen(value) then
+				tween(label, HOVER_TWEEN, { TextColor3 = THEME.OptionIdle })
+			end
+		end))
+		window:_track(row.InputBegan:Connect(function(input: InputObject)
+			if isClick(input) and not window:_blocked(row) then
+				window._handledAt = os.clock()
+				-- multi-pick lists stay open so several values can be picked in a row
+				if dropdown.Multi then
+					dropdown:Toggle(value)
+					return
+				end
+				dropdown:Set(value)
+				-- close on the next frame: every other handler for this click must still see the list open,
+				-- or the click reads as landing outside the settings panel (and on whatever is under it).
+				-- the list is on top, so any settings panel under it stays open
+				task.defer(function()
+					if window:_isOpen(list) then
+						window:_closePopup(list)
+					end
+				end)
+			end
+		end))
+	end
+
+	window:_track(box.MouseEnter:Connect(function()
+		hovering = true
+		refresh()
+	end))
+	window:_track(box.MouseLeave:Connect(function()
+		hovering = false
+		refresh()
+	end))
+	window:_track(box.InputBegan:Connect(function(input: InputObject)
+		if not isClick(input) or window:_blocked(box) then
+			return
+		end
+		if window:_isOpen(list) then
+			window:_closePopup(list)
+			return
+		end
+		-- the list matches the box's width and unfolds from its bottom edge
+		local width = box.AbsoluteSize.X
+		list.Size = UDim2.fromOffset(width, 0)
+		window:_openPopup(list, box, Vector2.new(box.AbsolutePosition.X, box.AbsolutePosition.Y + box.AbsoluteSize.Y), refresh)
+		tween(list, COLLAPSE_TWEEN, { Size = UDim2.fromOffset(width, listHeight) })
+		-- start scrolled so the chosen option is in view
+		local chosen = table.find(options.Values, dropdown.Value) or 1
+		scroller.CanvasPosition = Vector2.new(0, math.max(0, (chosen - shown) * DROPDOWN_OPTION_HEIGHT))
+		refresh()
+	end))
+
+	if dropdown.Multi then
+		dropdown:Set(options.Default or {}, true)
+	else
+		dropdown:Set(options.Default or options.Values[1], true)
+	end
+	return dropdown
+end
+
+local function paintOption(option: DropdownOption, selected: boolean)
+	option.Label.TextColor3 = if selected then THEME.OptionSelected else THEME.OptionIdle
+end
+
+function Dropdown._isChosen(self: Dropdown, value: string): boolean
+	if self.Multi then
+		return (self.Value :: any)[value] == true
+	end
+	return self.Value == value
+end
+
+-- the chosen values in list order (multi-pick dropdowns)
+function Dropdown.GetSelected(self: Dropdown): { string }
+	local chosen = {}
+	for _, value in self.Values do
+		if self:_isChosen(value) then
+			table.insert(chosen, value)
+		end
+	end
+	return chosen
+end
+
+-- single-pick: pass one value. multi-pick: pass the full list of values to have chosen
+function Dropdown.Set(self: Dropdown, value: any, instant: boolean?)
+	if self.Multi then
+		local chosen = {}
+		for _, item in value do
+			if self._options[item] then
+				chosen[item] = true
+			end
+		end
+		self.Value = chosen :: any
+		for name, option in self._options do
+			paintOption(option, chosen[name] == true)
+		end
+		local selected = self:GetSelected()
+		self._valueLabel.Text = if #selected > 0 then table.concat(selected, ", ") else "none"
+		if not instant and self.Callback then
+			task.spawn(self.Callback, selected)
+		end
+		return
+	end
+	local previous = self.Value
+	if previous == value or not self._options[value] then
+		return
+	end
+	self.Value = value
+	self._valueLabel.Text = value
+	local previousOption = self._options[previous]
+	if previousOption then
+		paintOption(previousOption, false)
+	end
+	paintOption(self._options[value], true)
+	if not instant and self.Callback then
+		task.spawn(self.Callback, value)
+	end
+end
+
+-- multi-pick: adds the value if it isn't chosen, removes it if it is
+function Dropdown.Toggle(self: Dropdown, value: string)
+	local chosen = self:GetSelected()
+	local index = table.find(chosen, value)
+	if index then
+		table.remove(chosen, index)
+	else
+		table.insert(chosen, value)
+	end
+	self:Set(chosen)
+end
+
+
+local Keybind = {}
+Keybind.__index = Keybind
+
+export type KeybindOptions = {
+	-- a KeyCode, or Enum.UserInputType.MouseButton2 / MouseButton3
+	Default: EnumItem?,
+	-- "toggle" flips on each press; "hold" is on only while the key is held
+	Mode: string?,
+}
+
+export type Keybind = typeof(setmetatable({} :: {
+	Text: string,
+	Key: EnumItem?,
+	Mode: string,
+	Active: boolean,
+	Callback: ((boolean) -> ())?,
+	Frame: Frame,
+	_label: TextLabel,
+	_box: Frame,
+	_window: any,
+}, Keybind))
+
+-- short names for the keys whose full names are long
+local KEY_NAMES: { [string]: string } = {
+	LeftShift = "LShift",
+	RightShift = "RShift",
+	LeftControl = "LCtrl",
+	RightControl = "RCtrl",
+	LeftAlt = "LAlt",
+	RightAlt = "RAlt",
+	MouseButton2 = "MB2",
+	MouseButton3 = "MB3",
+}
+
+local function keyName(key: EnumItem?): string
+	if not key then
+		return "none"
+	end
+	return KEY_NAMES[key.Name] or key.Name
+end
+
+-- a keybind row: label on the left, a small raised key box on the right. click the box, then press
+-- a key (or right / middle mouse) to bind it; escape cancels and backspace clears
+function Groupbox.AddKeybind(self: Groupbox, text: string, options: KeybindOptions?, callback: ((boolean) -> ())?): Keybind
+	local window = self.Window
+	local row = create("Frame", {
+		Name = text,
+		Size = UDim2.new(1, 0, 0, TOGGLE_HEIGHT),
+		BackgroundTransparency = 1,
+		LayoutOrder = self:_nextOrder(),
+		Parent = self.Content,
+	})
+	create("TextLabel", {
+		Name = "Label",
+		Size = UDim2.new(1, -(KEY_BOX_MIN_WIDTH + 8 - CHECKBOX_NUDGE), 1, 0),
+		BackgroundTransparency = 1,
+		FontFace = TAB_FONT,
+		Text = text,
+		TextColor3 = THEME.ToggleText,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Interactable = false,
+		Parent = row,
+	})
+
+	local keybind
+	local box = newButton(window, row, "Key", function()
+		keybind:_startBinding()
+	end)
+	box.AnchorPoint = Vector2.new(1, 0.5)
+	box.Position = UDim2.new(1, CHECKBOX_NUDGE, 0.5, 0)
+	local label = box:FindFirstChild("Label") :: TextLabel
+	label.TextSize = 11
+	-- the box hugs its text
+	local function fit()
+		box.Size = UDim2.fromOffset(math.max(KEY_BOX_MIN_WIDTH, label.TextBounds.X + KEY_BOX_PADDING * 2), KEY_BOX_HEIGHT)
+	end
+	window:_track(label:GetPropertyChangedSignal("TextBounds"):Connect(fit))
+
+	keybind = setmetatable({
+		Text = text,
+		Key = options and options.Default,
+		Mode = options and options.Mode or "toggle",
+		Active = false,
+		Callback = callback,
+		Frame = row,
+		_label = label,
+		_box = box,
+		_window = window,
+	}, Keybind)
+	label.Text = keyName(keybind.Key)
+	fit()
+	table.insert(window._keybinds, keybind)
+	window:_refreshKeybinds()
+	return keybind
+end
+
+function Keybind._startBinding(self: Keybind)
+	local window = self._window
+	-- deferred so the click that opened binding isn't read as the new key
+	task.defer(function()
+		window._binding = self
+		self._label.Text = "..."
+	end)
+end
+
+-- binds a new key; nil clears it
+function Keybind.SetKey(self: Keybind, key: EnumItem?)
+	self.Key = key
+	self._label.Text = keyName(key)
+	if not key and self.Active then
+		self:SetActive(false)
+	end
+	self._window:_refreshKeybinds()
+end
+
+function Keybind.SetActive(self: Keybind, active: boolean)
+	if self.Active == active then
+		return
+	end
+	self.Active = active
+	if self.Callback then
+		task.spawn(self.Callback, active)
+	end
+	self._window:_refreshKeybinds()
+end
+
+local function matches(key: EnumItem?, input: InputObject): boolean
+	return key ~= nil and (input.KeyCode == key or input.UserInputType == key)
+end
+
+-- one listener for every keybind: finishes a pending bind, otherwise fires the matching binds
+function Library._listenKeybinds(self: Library)
+	self:_track(UserInputService.InputBegan:Connect(function(input: InputObject, processed: boolean)
+		local binding = self._binding
+		if binding then
+			local inputType = input.UserInputType
+			if inputType == Enum.UserInputType.Keyboard then
+				self._binding = nil
+				if input.KeyCode == Enum.KeyCode.Escape then
+					binding:SetKey(binding.Key)
+				elseif input.KeyCode == Enum.KeyCode.Backspace then
+					binding:SetKey(nil)
+				else
+					binding:SetKey(input.KeyCode)
+				end
+			elseif inputType == Enum.UserInputType.MouseButton2 or inputType == Enum.UserInputType.MouseButton3 then
+				self._binding = nil
+				binding:SetKey(inputType)
+			end
+			return
+		end
+		-- typing in a text box never triggers binds
+		if UserInputService:GetFocusedTextBox() then
+			return
+		end
+		for _, keybind in self._keybinds do
+			if matches(keybind.Key, input) then
+				if keybind.Mode == "hold" then
+					keybind:SetActive(true)
+				else
+					keybind:SetActive(not keybind.Active)
+				end
+			end
+		end
+	end))
+	self:_track(UserInputService.InputEnded:Connect(function(input: InputObject)
+		for _, keybind in self._keybinds do
+			if keybind.Mode == "hold" and matches(keybind.Key, input) then
+				keybind:SetActive(false)
+			end
+		end
+	end))
+end
+
+-- a draggable overlay card faced like a button: shadow, gradient face and the top-edge shine. the
+-- keybind list also gets an accent strip down its left edge. the card tweens to its content's size
+-- whenever that changes, so it grows and shrinks smoothly. returns the card and its content frame
+function Library._newOverlay(self: Library, name: string, position: UDim2, anchor: Vector2, accentStrip: boolean): (Frame, Frame)
+	local card = create("Frame", {
+		Name = name,
+		AnchorPoint = anchor,
+		Position = position,
+		Size = UDim2.fromOffset(0, 0),
+		BackgroundTransparency = 1,
+		Visible = false,
+		ZIndex = 15,
+		Parent = self.ScreenGui,
+	})
+	create("Frame", {
+		Name = "Shadow",
+		Position = UDim2.fromOffset(0, 1),
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = THEME.RaisedShadow,
+		BackgroundTransparency = THEME.RaisedShadowTransparency,
+		BorderSizePixel = 0,
+		Interactable = false,
+		Parent = card,
+	})
+	-- everything but the shadow is clipped, so text never spills while the card is resizing
+	local clip = create("Frame", {
+		Name = "Clip",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		Parent = card,
+	})
+	create("UIGradient", { Rotation = 90, Color = linear(THEME.RaisedTop, THEME.RaisedBottom), Parent = clip })
+	local handle = sinkInput(clip)
+	create("Frame", {
+		Name = "Highlight",
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = THEME.RaisedHighlight,
+		BackgroundTransparency = THEME.RaisedHighlightTransparency,
+		BorderSizePixel = 0,
+		Interactable = false,
+		ZIndex = 2,
+		Parent = clip,
+	})
+	if accentStrip then
+		local strip = create("Frame", {
+			Name = "Accent",
+			Size = UDim2.new(0, 2, 1, 0),
+			BorderSizePixel = 0,
+			Interactable = false,
+			ZIndex = 2,
+			Parent = clip,
+		})
+		self:_onAccent(function(color)
+			strip.BackgroundColor3 = color
+		end)
+	end
+	local content = create("Frame", {
+		Name = "Content",
+		Size = UDim2.fromOffset(0, 0),
+		AutomaticSize = Enum.AutomaticSize.XY,
+		BackgroundTransparency = 1,
+		ZIndex = 3,
+		Parent = clip,
+	})
+	create("UIPadding", {
+		PaddingTop = UDim.new(0, 4),
+		PaddingBottom = UDim.new(0, 4),
+		PaddingLeft = UDim.new(0, OVERLAY_PADDING + (if accentStrip then 2 else 0)),
+		PaddingRight = UDim.new(0, OVERLAY_PADDING),
+		Parent = content,
+	})
+	create("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2), Parent = content })
+
+	-- follow the content's size: the first measurement snaps, later ones ease
+	local sized = false
+	self:_track(content:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+		local goal = UDim2.fromOffset(content.AbsoluteSize.X, content.AbsoluteSize.Y)
+		if sized and card.Visible then
+			tween(card, OVERLAY_RESIZE_TWEEN, { Size = goal })
+		else
+			card.Size = goal
+		end
+		sized = true
+	end))
+	-- grab it anywhere to move it. the sink takes the click (so it never reaches the game), so it's
+	-- the drag handle too
+	self:_makeDraggable(handle, card)
+	return card, content
+end
+
+local function overlayText(parent: Instance, text: string, color: Color3, order: number): TextLabel
+	return create("TextLabel", {
+		Name = "Text",
+		Size = UDim2.fromOffset(0, OVERLAY_LINE_HEIGHT),
+		AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundTransparency = 1,
+		FontFace = TAB_FONT,
+		Text = text,
+		TextColor3 = color,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		LayoutOrder = order,
+		Interactable = false,
+		Parent = parent,
+	})
+end
+
+-- everything the watermark can show, in the order it shows them
+local WATERMARK_INFO = { "fps", "ping", "time", "region", "ram usage", "cpu usage" }
+
+-- the watermark: the title plus whichever info is picked, refreshed twice a second
+function Library._buildWatermark(self: Library)
+	local card, content = self:_newOverlay("Watermark", UDim2.new(0.5, 0, 0, OVERLAY_MARGIN), Vector2.new(0.5, 0), false)
+	local label = overlayText(content, "", THEME.Title, 1)
+	self._watermark = card
+	self._watermarkTitle = self.Title.Text
+	self._watermarkInfo = { fps = true, ping = true, time = true }
+
+	-- the player's country only needs looking up once
+	local region = "..."
+	task.spawn(function()
+		local ok, code = pcall(function()
+			return Services.LocalizationService:GetCountryRegionForPlayerAsync(Players.LocalPlayer)
+		end)
+		region = if ok then code else "?"
+	end)
+
+	local Stats = Services.Stats
+	local frames, elapsed = 0, 0
+	local function render(fps: number)
+		local info = self._watermarkInfo
+		local parts = { self._watermarkTitle }
+		if info.fps then
+			table.insert(parts, `{fps} fps`)
+		end
+		if info.ping then
+			table.insert(parts, `{math.round(Players.LocalPlayer:GetNetworkPing() * 1000)} ms`)
+		end
+		if info.time then
+			-- 12-hour clock without a leading zero: 3:05:09 PM
+			local clock = (os.date("%I:%M:%S %p") :: string):gsub("^0", "")
+			table.insert(parts, clock)
+		end
+		if info.region then
+			table.insert(parts, region)
+		end
+		if info["ram usage"] then
+			table.insert(parts, `{math.round(Stats:GetTotalMemoryUsageMb())} mb`)
+		end
+		if info["cpu usage"] then
+			-- the share of each frame the cpu spends rendering, running scripts and stepping physics
+			local busy = Stats.RenderCPUFrameTime + (Stats.HeartbeatTimeMs + Stats.PhysicsStepTimeMs) / 1000
+			table.insert(parts, `{math.clamp(math.round(busy / math.max(Stats.FrameTime, 1e-4) * 100), 0, 100)}% cpu`)
+		end
+		label.Text = table.concat(parts, "  |  ")
+	end
+	self._renderWatermark = function()
+		render(math.round(1 / math.max(Stats.FrameTime, 1e-4)))
+	end
+
+	local update = LVP_NO_VIRTUALIZE(function(deltaTime: number)
+		frames += 1
+		elapsed += deltaTime
+		if elapsed < 0.5 or not card.Visible then
+			return
+		end
+		local fps = math.round(frames / elapsed)
+		frames, elapsed = 0, 0
+		render(fps)
+	end)
+	self._renderWatermark()
+	self:_track(RunService.Heartbeat:Connect(update))
+end
+
+function Library.SetWatermark(self: Library, visible: boolean, title: string?)
+	if title then
+		self._watermarkTitle = if title ~= "" then title else self.Title.Text
+		self._renderWatermark()
+	end
+	self._watermark.Visible = visible
+end
+
+-- picks which info the watermark shows, from WATERMARK_INFO
+function Library.SetWatermarkInfo(self: Library, shown: { string })
+	local info = {}
+	for _, name in shown do
+		info[name] = true
+	end
+	self._watermarkInfo = info
+	self._renderWatermark()
+end
+
+-- the keybind list: every bound key, with the active ones lit in the accent
+function Library._buildKeybindList(self: Library)
+	local card, content = self:_newOverlay("Keybinds", UDim2.new(0, OVERLAY_MARGIN, 0.5, -60), Vector2.zero, false)
+	overlayText(content, "keybinds", THEME.Title, 0)
+	self._keybindList = card
+	self._keybindRows = content
+end
+
+-- the extra info overlay: the game, players, how long the server and this session have been up,
+-- and the executor, refreshed every second
+function Library._buildExtraInfo(self: Library)
+	local card, content = self:_newOverlay("ExtraInfo", UDim2.new(1, -OVERLAY_MARGIN, 0.5, -60), Vector2.new(1, 0), false)
+	overlayText(content, "extra info", THEME.Title, 0)
+	local lines = {}
+	for index, name in { "game", "players", "server", "session", "executor" } do
+		lines[name] = overlayText(content, "", THEME.LabelText, index)
+	end
+	self._extraInfo = card
+
+	local gameName = "..."
+	task.spawn(function()
+		local ok, info = pcall(function()
+			return Services.MarketplaceService:GetProductInfo(game.PlaceId)
+		end)
+		gameName = if ok and info and info.Name then info.Name else tostring(game.PlaceId)
+	end)
+	local executor = "unknown"
+	if identifyexecutor then
+		local ok, name = pcall(identifyexecutor)
+		if ok and name then
+			executor = tostring(name)
+		end
+	end
+	local started = os.clock()
+
+	local function clock(seconds: number): string
+		seconds = math.floor(seconds)
+		local hours = seconds // 3600
+		local minutes = seconds // 60 % 60
+		if hours > 0 then
+			return string.format("%d:%02d:%02d", hours, minutes, seconds % 60)
+		end
+		return string.format("%d:%02d", minutes, seconds % 60)
+	end
+	local function render()
+		lines.game.Text = `game  {gameName}`
+		lines.players.Text = `players  {#Players:GetPlayers()} / {Players.MaxPlayers}`
+		lines.server.Text = `server up  {clock(workspace.DistributedGameTime)}`
+		lines.session.Text = `session  {clock(os.clock() - started)}`
+		lines.executor.Text = `executor  {executor}`
+	end
+	render()
+	local elapsed = 0
+	self:_track(RunService.Heartbeat:Connect(function(deltaTime: number)
+		elapsed += deltaTime
+		if elapsed >= 1 and card.Visible then
+			elapsed = 0
+			render()
+		end
+	end))
+end
+
+function Library.SetExtraInfo(self: Library, visible: boolean)
+	self._extraInfo.Visible = visible
+end
+
+function Library._refreshKeybinds(self: Library)
+	local content = self._keybindRows
+	if not content then
+		return
+	end
+	for _, child in content:GetChildren() do
+		if child:IsA("TextLabel") and child.LayoutOrder > 0 then
+			child:Destroy()
+		end
+	end
+	for index, keybind in self._keybinds do
+		-- "active only" hides binds that are switched off
+		if keybind.Key and (keybind.Active or self._keybindListMode ~= "active only") then
+			local line = overlayText(content, `[{keyName(keybind.Key)}]  {keybind.Text}`, THEME.LabelText, index)
+			if keybind.Active then
+				line.TextColor3 = self.Accent
+			end
+		end
+	end
+end
+
+-- "all" lists every bound key; "active only" lists just the ones switched on
+function Library.SetKeybindListMode(self: Library, mode: string)
+	self._keybindListMode = mode
+	self:_refreshKeybinds()
+end
+
+function Library.SetKeybindList(self: Library, visible: boolean)
+	self._keybindList.Visible = visible
+end
+
+-- the menu tab every window gets, always last: overlays (watermark, keybind list) and theming
+-- (accent colour, the key that shows and hides the window)
+function Library._buildMenu(self: Library)
+	local menu = self:AddTab("menu")
+	menu.Button.LayoutOrder = 1e6
+
+	local overlays = menu:AddSubTab("overlays")
+	local watermark = overlays:AddGroupbox("watermark", "left")
+	watermark:AddToggle("show watermark", true, function(value)
+		self:SetWatermark(value)
+	end)
+	watermark:AddTextbox("watermark text", { Default = self.Title.Text, Placeholder = self.Title.Text }, function(value)
+		self:SetWatermark(self._watermark.Visible, value)
+	end)
+	watermark:AddDropdown("watermark info", {
+		Values = WATERMARK_INFO,
+		Default = { "fps", "ping", "time" },
+		Multi = true,
+	}, function(shown)
+		self:SetWatermarkInfo(shown)
+	end)
+	local keybinds = overlays:AddGroupbox("other overlays", "right")
+	keybinds:AddToggle("show keybind list", true, function(value)
+		self:SetKeybindList(value)
+	end)
+	keybinds:AddDropdown("keybind list shows", { Values = { "all", "active only" }, Default = "all" }, function(mode)
+		self:SetKeybindListMode(mode)
+	end)
+	keybinds:AddToggle("show extra info", true, function(value)
+		self:SetExtraInfo(value)
+	end)
+
+	local theming = menu:AddSubTab("theming")
+	local window = theming:AddGroupbox("menu", "right")
+	self:_buildTheming(theming)
+	window:AddKeybind("menu key", { Default = Enum.KeyCode.RightShift }, function(hidden)
+		self:SetVisible(not hidden)
+	end)
+end
+
+-- a gear button that opens a settings popup. place says where the popup drops to
+local function attachSettings(window: any, gear: ImageLabel, title: string, place: () -> Vector2, onHover: ((boolean) -> ())?): Groupbox
+	local popup, content = newPopup(window, `{title} settings`, SETTINGS_WIDTH, POPUP_PADDING, GROUPBOX_ITEM_GAP)
+	local settings = setmetatable({
+		Name = title,
+		Frame = popup,
+		Content = content,
+		Collapsed = false,
+		Window = window,
+		_iconBar = nil :: any,
+		_contentHeight = 0,
+		_order = 0,
+	}, Groupbox)
+	local over = false
+	local function setGear(active: boolean)
+		tween(gear, HOVER_TWEEN, { ImageColor3 = if active then THEME.GroupboxIconHover else THEME.GroupboxIcon })
+		-- six teeth, so a 60 degree turn lands back on the same silhouette
+		tween(gear, COLLAPSE_TWEEN, { Rotation = GEAR_ROTATION + if window:_isOpen(popup) then 60 else 0 })
+	end
+	window:_track(gear.MouseEnter:Connect(function()
+		over = true
+		if onHover then
+			onHover(true)
+		end
+		setGear(true)
+	end))
+	window:_track(gear.MouseLeave:Connect(function()
+		over = false
+		if onHover then
+			onHover(false)
+		end
+		setGear(window:_isOpen(popup))
+	end))
+	window:_track(gear.InputBegan:Connect(function(input: InputObject)
+		if not isClick(input) or window:_blocked(gear) then
+			return
+		end
+		if window:_isOpen(popup) then
+			window:_closePopups(0)
+			return
+		end
+		window:_openPopup(popup, gear, place(), function()
+			setGear(over)
+		end)
+		setGear(true)
+	end))
+	return settings
+end
+--------------------------------------------------------------------------------
+-- SidePanel: a panel against the window's right edge that slides out while one of the subtabs
+-- bound to it is open. the library only frames it (header, title, settings gear, body); what is
+-- drawn in the body is up to the script, which hears about changes through OnChanged
+--------------------------------------------------------------------------------
+
+local SidePanel = {}
+SidePanel.__index = SidePanel
+local SidePanelBinding = {}
+SidePanelBinding.__index = SidePanelBinding
+
+export type SidePanelOptions = {
+	-- the settings popup's name; the header shows the bound page's title
+	Name: string?,
+	Width: number?,
+}
+
+export type SidePanelBinding = typeof(setmetatable({} :: {
+	Panel: any,
+	Page: Frame,
+	Title: string,
+	-- anything the script wants back when this binding is shown
+	Data: any,
+	Visible: boolean,
+}, SidePanelBinding))
+
+export type SidePanel = typeof(setmetatable({} :: {
+	Window: any,
+	Frame: Frame,
+	Body: Frame,
+	Title: TextLabel,
+	-- the settings popup behind the gear: add toggles and sliders to it like a groupbox
+	Settings: Groupbox,
+	Width: number,
+	-- the binding on show, or nil while the panel is away
+	Shown: SidePanelBinding?,
+	_bindings: { SidePanelBinding },
+	_listeners: { (SidePanelBinding?) -> () },
+	_panel: Frame,
+	_refreshQueued: boolean,
+	_motion: number,
+}, SidePanel))
+
+function Library.AddSidePanel(self: Library, options: SidePanelOptions?): SidePanel
+	local width = options and options.Width or SIDE_PANEL_WIDTH
+	local name = options and options.Name or "panel"
+	-- the clip sits beside the window; the panel slides out from behind its left edge
+	local clip = create("Frame", {
+		Name = "SidePanel",
+		Position = UDim2.new(1, SIDE_PANEL_GAP, 0, 0),
+		Size = UDim2.fromOffset(width, WINDOW_SIZE.Y),
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+		Visible = false,
+		Parent = self.Main,
+	})
+	local panel = create("Frame", {
+		Name = "Panel",
+		Position = UDim2.fromOffset(-width, 0),
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = THEME.GroupboxBody,
+		BorderSizePixel = 0,
+		Parent = clip,
+	})
+	sinkInput(panel)
+	-- a raised header like a groupbox's
+	local header = strip("Header", panel, 0, GROUPBOX_HEADER_HEIGHT, THEME.GroupboxHeaderTop, THEME.GroupboxHeaderBottom)
+	header.ZIndex = 4
+	create("Frame", {
+		Name = "Highlight",
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = THEME.RaisedHighlight,
+		BackgroundTransparency = THEME.RaisedHighlightTransparency,
+		BorderSizePixel = 0,
+		Interactable = false,
+		ZIndex = 5,
+		Parent = header,
+	})
+	local title = create("TextLabel", {
+		Name = "Title",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		FontFace = TITLE_FONT,
+		Text = "",
+		TextColor3 = THEME.Title,
+		TextSize = 14,
+		ZIndex = 5,
+		Interactable = false,
+		Parent = header,
+	})
+	local gear = create("ImageLabel", {
+		Name = "Settings",
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -GROUPBOX_PADDING, 0.5, 0),
+		Size = UDim2.fromOffset(GEAR_SIZE, GEAR_SIZE),
+		BackgroundTransparency = 1,
+		Image = GEAR_IMAGE,
+		ImageColor3 = THEME.GroupboxIcon,
+		Rotation = GEAR_ROTATION,
+		ZIndex = 5,
+		Parent = header,
+	})
+	local body = create("Frame", {
+		Name = "Body",
+		Position = UDim2.fromOffset(0, GROUPBOX_HEADER_HEIGHT),
+		Size = UDim2.new(1, 0, 1, -GROUPBOX_HEADER_HEIGHT),
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+		Interactable = false,
+		ZIndex = 2,
+		Parent = panel,
+	})
+	local settings = attachSettings(self, gear, name, function()
+		return Vector2.new(
+			gear.AbsolutePosition.X + gear.AbsoluteSize.X - SETTINGS_WIDTH,
+			header.AbsolutePosition.Y + header.AbsoluteSize.Y + POPUP_GAP
+		)
+	end)
+	return setmetatable({
+		Window = self,
+		Frame = clip,
+		Body = body,
+		Title = title,
+		Settings = settings,
+		Width = width,
+		Shown = nil,
+		_bindings = {},
+		_listeners = {},
+		_panel = panel,
+		_refreshQueued = false,
+		_motion = 0,
+	}, SidePanel)
+end
+
+-- shows the panel while `subTab` is open. options.Title is the header text (the subtab's name,
+-- capitalised, by default); options.Data comes back through OnChanged and Shown
+function SidePanel.Bind(self: SidePanel, subTab: SubTab, options: { Title: string?, Data: any }?): SidePanelBinding
+	local name = subTab.Name
+	local binding = setmetatable({
+		Panel = self,
+		Page = subTab.Page,
+		Title = options and options.Title or name:sub(1, 1):upper() .. name:sub(2),
+		Data = options and options.Data,
+		Visible = true,
+	}, SidePanelBinding)
+	table.insert(self._bindings, binding)
+	self.Window:_track(subTab.Page:GetPropertyChangedSignal("Visible"):Connect(function()
+		self:_queueRefresh()
+	end))
+	self:_queueRefresh()
+	return binding
+end
+
+-- hears which binding is on show (nil when the panel slides away)
+function SidePanel.OnChanged(self: SidePanel, callback: (SidePanelBinding?) -> ())
+	table.insert(self._listeners, callback)
+end
+
+-- a tab switch hides one page and shows the next in two steps; waiting a beat sees only the result,
+-- so switching between two bound subtabs swaps the content instead of sliding out and back
+function SidePanel._queueRefresh(self: SidePanel)
+	if self._refreshQueued then
+		return
+	end
+	self._refreshQueued = true
+	task.defer(function()
+		self._refreshQueued = false
+		self:_refresh()
+	end)
+end
+
+function SidePanel._refresh(self: SidePanel)
+	local shown = nil
+	for _, binding in self._bindings do
+		if binding.Visible and binding.Page.Visible then
+			shown = binding
+		end
+	end
+	if shown then
+		self.Title.Text = shown.Title
+	end
+	if shown == self.Shown then
+		return
+	end
+	local wasOpen = self.Shown ~= nil
+	self.Shown = shown
+	if (shown ~= nil) ~= wasOpen then
+		self:_slide(shown ~= nil)
+	end
+	for _, listener in self._listeners do
+		task.spawn(listener, shown)
+	end
+end
+
+function SidePanel._slide(self: SidePanel, open: boolean)
+	self._motion += 1
+	local motion = self._motion
+	if open then
+		self.Frame.Visible = true
+		tween(self._panel, SIDE_PANEL_TWEEN, { Position = UDim2.fromOffset(0, 0) })
+		return
+	end
+	self.Window:_closePopups(0)
+	local away = TweenService:Create(self._panel, SIDE_PANEL_CLOSE_TWEEN, { Position = UDim2.fromOffset(-self.Width, 0) })
+	away.Completed:Connect(function(state: Enum.PlaybackState)
+		-- a newer slide (opening again) owns the panel now
+		if state == Enum.PlaybackState.Completed and self._motion == motion then
+			self.Frame.Visible = false
+		end
+	end)
+	away:Play()
+end
+
+function SidePanelBinding.SetVisible(self: SidePanelBinding, visible: boolean)
+	self.Visible = visible
+	self.Panel:_queueRefresh()
+end
+function Library._makeDraggable(self: Library, handle: GuiObject, frame: GuiObject)
+	local dragging = false
+	local scaleX, scaleY = frame.Position.X.Scale, frame.Position.Y.Scale
+	local currentX, currentY = frame.Position.X.Offset, frame.Position.Y.Offset
+	local targetX, targetY = currentX, currentY
+	local grabX, grabY = 0, 0
+	local glide: RBXScriptConnection? = nil
+
+	-- eases toward the mouse every frame, then unhooks itself once settled
+	local step = LVP_NO_VIRTUALIZE(function(deltaTime: number)
+		local alpha = 1 - math.exp(-DRAG_SMOOTHNESS * deltaTime)
+		currentX += (targetX - currentX) * alpha
+		currentY += (targetY - currentY) * alpha
+		if not dragging and math.abs(targetX - currentX) < 0.1 and math.abs(targetY - currentY) < 0.1 then
+			currentX, currentY = targetX, targetY
+			if glide then
+				glide:Disconnect()
+				glide = nil
+			end
+		end
+		frame.Position = UDim2.new(scaleX, math.round(currentX), scaleY, math.round(currentY))
+	end)
+
+	self:_track(handle.InputBegan:Connect(function(input: InputObject)
+		if not isClick(input) then
+			return
+		end
+		dragging = true
+		-- remember where on the window it was grabbed so it never jumps
+		grabX, grabY = input.Position.X - targetX, input.Position.Y - targetY
+		if not glide then
+			glide = RunService.RenderStepped:Connect(step)
+		end
+	end))
+
+	self:_track(UserInputService.InputEnded:Connect(function(input: InputObject)
+		if isClick(input) then
+			dragging = false
+		end
+	end))
+
+	-- fires on every mouse move, so it stays native
+	local onMove = LVP_NO_VIRTUALIZE(function(input: InputObject)
+		if not dragging then
+			return
+		end
+		local inputType = input.UserInputType
+		if inputType ~= Enum.UserInputType.MouseMovement and inputType ~= Enum.UserInputType.Touch then
+			return
+		end
+		targetX, targetY = input.Position.X - grabX, input.Position.Y - grabY
+	end)
+	self:_track(UserInputService.InputChanged:Connect(onMove))
+
+	self:_track(frame.Destroying:Connect(function()
+		if glide then
+			glide:Disconnect()
+			glide = nil
+		end
+	end))
+end
+
+export type NotifyOptions = {
+	Title: string?,
+	Text: string,
+	-- seconds before it slides away; defaults to NOTIFY_DURATION
+	Duration: number?,
+}
+
+-- the stack in the screen's top-right corner; made on first use and shared by every notification
+function Library._notifyStack(self: Library): Frame
+	local stack = self.ScreenGui:FindFirstChild("Notifications") :: Frame?
+	if stack then
+		return stack
+	end
+	local holder = create("Frame", {
+		Name = "Notifications",
+		AnchorPoint = Vector2.new(1, 0),
+		-- IgnoreGuiInset puts y = 0 at the very top of the screen
+		Position = UDim2.new(1, -NOTIFY_MARGIN, 0, NOTIFY_MARGIN),
+		Size = UDim2.new(0, NOTIFY_WIDTH, 1, -NOTIFY_MARGIN * 2),
+		BackgroundTransparency = 1,
+		ZIndex = 20,
+		Parent = self.ScreenGui,
+	})
+	create("UIListLayout", {
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		Padding = UDim.new(0, NOTIFY_GAP),
+		Parent = holder,
+	})
+	return holder
+end
+
+-- a raised card in the top-right corner of the screen. new ones stack below the ones already
+-- showing; each slides in from the right, waits, then slides out and closes its gap
+function Library.Notify(self: Library, options: NotifyOptions | string)
+	local settings: NotifyOptions = if type(options) == "string" then { Text = options } else options
+	local duration = settings.Duration or NOTIFY_DURATION
+	local stack = self:_notifyStack()
+	self._notifyOrder = (self._notifyOrder or 0) + 1
+
+	-- the slot reserves the card's height in the stack; the card slides inside it
+	local slot = create("Frame", {
+		Name = "Notification",
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		LayoutOrder = self._notifyOrder,
+		Parent = stack,
+	})
+	local card = create("Frame", {
+		Name = "Card",
+		Position = UDim2.fromOffset(NOTIFY_WIDTH + NOTIFY_MARGIN, 0),
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Parent = slot,
+	})
+	-- faced exactly like a button: shadow a pixel below, gradient face, highlight on the top edge
+	create("Frame", {
+		Name = "Shadow",
+		Position = UDim2.fromOffset(0, 1),
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = THEME.RaisedShadow,
+		BackgroundTransparency = THEME.RaisedShadowTransparency,
+		BorderSizePixel = 0,
+		Interactable = false,
+		Parent = card,
+	})
+	local face = create("Frame", {
+		Name = "Face",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		Interactable = false,
+		Parent = card,
+	})
+	create("UIGradient", { Rotation = 90, Color = linear(THEME.RaisedTop, THEME.RaisedBottom), Parent = face })
+	create("Frame", {
+		Name = "Highlight",
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = THEME.RaisedHighlight,
+		BackgroundTransparency = THEME.RaisedHighlightTransparency,
+		BorderSizePixel = 0,
+		ZIndex = 2,
+		Parent = card,
+	})
+	local body = create("Frame", {
+		Name = "Body",
+		Size = UDim2.fromScale(1, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		ZIndex = 3,
+		Parent = card,
+	})
+	create("UIPadding", {
+		PaddingTop = UDim.new(0, NOTIFY_PADDING),
+		PaddingBottom = UDim.new(0, NOTIFY_PADDING),
+		PaddingLeft = UDim.new(0, NOTIFY_PADDING),
+		PaddingRight = UDim.new(0, NOTIFY_PADDING),
+		Parent = body,
+	})
+	create("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2), Parent = body })
+	if settings.Title then
+		create("TextLabel", {
+			Name = "Title",
+			Size = UDim2.new(1, 0, 0, 14),
+			BackgroundTransparency = 1,
+			FontFace = TAB_FONT,
+			Text = settings.Title,
+			TextColor3 = THEME.TabSelected,
+			TextSize = 13,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			LayoutOrder = 1,
+			Parent = body,
+		})
+	end
+	create("TextLabel", {
+		Name = "Text",
+		Size = UDim2.fromScale(1, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		FontFace = LABEL_FONT,
+		Text = settings.Text,
+		TextColor3 = THEME.LabelText,
+		TextSize = 12,
+		TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		LayoutOrder = 2,
+		Parent = body,
+	})
+	tween(card, NOTIFY_TWEEN, { Position = UDim2.fromOffset(0, 0) })
+
+	task.delay(duration, function()
+		if not slot.Parent then
+			return
+		end
+		local out = TweenService:Create(card, NOTIFY_TWEEN, { Position = UDim2.fromOffset(NOTIFY_WIDTH + NOTIFY_MARGIN, 0) })
+		out:Play()
+		out.Completed:Wait()
+		-- close the gap so the cards below slide up
+		slot.AutomaticSize = Enum.AutomaticSize.None
+		slot.Size = UDim2.new(1, 0, 0, slot.AbsoluteSize.Y)
+		card.Visible = false
+		local close = TweenService:Create(slot, COLLAPSE_TWEEN, { Size = UDim2.new(1, 0, 0, 0) })
+		close:Play()
+		close.Completed:Wait()
+		slot:Destroy()
+	end)
+end
+
+function Library.Destroy(self: Library)
+	-- destroy first so Destroying handlers (glide) still run
+	self.ScreenGui:Destroy()
+	for _, connection in self._connections do
+		connection:Disconnect()
+	end
+	table.clear(self._connections)
+	-- one failing cleanup mustn't stop the rest
+	for _, cleanup in self._cleanups do
+		local ok, problem = pcall(cleanup)
+		if not ok then
+			warn(`[Spectral] cleanup failed: {problem}`)
+		end
+	end
+	table.clear(self._cleanups)
+	if genv.UILibraryWindow == self then
+		genv.UILibraryWindow = nil
+	end
+end
+
+-- the building blocks the library is made of, for scripts that draw their own pieces in its style
+-- (an esp preview in a side panel, say)
+Library.Util = {
+	Create = create,
+	Tween = tween,
+	Strip = strip,
+	IsClick = isClick,
+	GuiParent = guiParent,
+	Services = Services,
+	Theme = THEME,
+	Fonts = { Title = TITLE_FONT, Tab = TAB_FONT, Label = LABEL_FONT },
+	WindowSize = WINDOW_SIZE,
+	AttachSettings = attachSettings,
+}
+
+genv.UILibrary = Library
+return Library
