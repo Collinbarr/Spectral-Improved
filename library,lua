@@ -1256,6 +1256,148 @@ function Library.SetThemeColor(self: Library, key: string, color: Color3)
 	end
 end
 
+-- a colour as one number (16 bits a channel), cheap to look up
+local function colorNumber(color: Color3): number
+	return math.floor(color.R * 65535 + 0.5) * 4294967296 + math.floor(color.G * 65535 + 0.5) * 65536 + math.floor(color.B * 65535 + 0.5)
+end
+-- every colour a theme entry has ever had -> that entry, so a recolour pass still finds elements
+-- left on an older colour when a newer change started before the last pass finished
+local themeHistory: { [number]: string } = {}
+for key, value in THEME do
+	if typeof(value) == "Color3" then
+		themeHistory[colorNumber(value)] = key
+	end
+end
+-- the colour properties of each instance class, worked out once per class
+local classProperties: { [string]: { string } } = {}
+local function propertiesOf(instance: Instance): { string }
+	local known = classProperties[instance.ClassName]
+	if known then
+		return known
+	end
+	local list = {}
+	for className, properties in COLOR_PROPERTIES do
+		if instance:IsA(className) then
+			for _, property in properties do
+				table.insert(list, property)
+			end
+		end
+	end
+	classProperties[instance.ClassName] = list
+	return list
+end
+local THEME_PASS_BUDGET = 0.002
+
+-- recolours many theme entries at once. the theme table, tab styles and pickers change right away;
+-- the window's elements are repainted over the next few frames, a slice per frame, so even a
+-- whole preset never stalls a frame. changes: theme key -> new colour
+function Library.SetThemeColors(self: Library, changes: { [string]: Color3 })
+	local olds: { [string]: Color3 } = {}
+	for key in changes do
+		if typeof(THEME[key]) == "Color3" then
+			olds[key] = THEME[key]
+		end
+	end
+	-- colours already spoken for: the reserved ones, entries not changing, and the new ones as they're
+	-- placed. a colour another entry once had is avoided too, or the repaint would hand it over
+	local taken: { [number]: boolean } = {}
+	for _, reserved in THEME_RESERVED do
+		taken[colorNumber(reserved)] = true
+	end
+	for key, value in THEME do
+		if typeof(value) == "Color3" and not olds[key] then
+			taken[colorNumber(value)] = true
+		end
+	end
+	local any = false
+	for key, old in olds do
+		local wanted = changes[key]
+		local color = wanted
+		local step = 0
+		while true do
+			local number = colorNumber(color)
+			local owner = themeHistory[number]
+			if not taken[number] and (owner == nil or owner == key) then
+				taken[number] = true
+				break
+			end
+			step += 1
+			color = Color3.new(wanted.R, wanted.G, math.clamp(wanted.B + (if wanted.B > 0.5 then -1 else 1) * step * 0.0004, 0, 1))
+		end
+		THEME[key] = color
+		themeHistory[colorNumber(color)] = key
+		if color ~= old then
+			any = true
+			for _, style in { TAB_STYLE, SUBTAB_STYLE } :: { any } do
+				for field, value in style do
+					if value == old then
+						style[field] = color
+					end
+				end
+			end
+			local picker = self._themePickers[key]
+			if picker and picker.Value ~= color then
+				picker:Set(color, nil, true)
+			end
+		end
+	end
+	if not any then
+		return
+	end
+
+	local function current(color: Color3): Color3?
+		local key = themeHistory[colorNumber(color)]
+		local now = key and THEME[key]
+		return if now and now ~= color then now else nil
+	end
+	self._themePass = (self._themePass or 0) + 1
+	local pass = self._themePass
+	local elements = self.ScreenGui:GetDescendants()
+	task.spawn(function()
+		local index = 1
+		while index <= #elements do
+			if self._themePass ~= pass then
+				-- a newer change took over; it repaints everything itself
+				return
+			end
+			local sliceEnd = os.clock() + THEME_PASS_BUDGET
+			while index <= #elements and os.clock() < sliceEnd do
+				for _ = 1, 64 do
+					local instance = elements[index]
+					index += 1
+					if not instance then
+						break
+					end
+					if instance:IsA("UIGradient") then
+						local keypoints = instance.Color.Keypoints
+						local changed = false
+						for at, keypoint in keypoints do
+							local color = current(keypoint.Value)
+							if color then
+								keypoints[at] = ColorSequenceKeypoint.new(keypoint.Time, color)
+								changed = true
+							end
+						end
+						if changed then
+							instance.Color = ColorSequence.new(keypoints)
+						end
+					else
+						for _, property in propertiesOf(instance) do
+							local color = current((instance :: any)[property])
+							if color then
+								(instance :: any)[property] = color
+							end
+						end
+					end
+				end
+			end
+			if index <= #elements then
+				task.wait()
+			end
+		end
+	end)
+end
+
 -- the theme as a short text: every colour as hex, plus the accent
 function Library.ExportTheme(self: Library): string
 	local colors = {}
@@ -1270,12 +1412,14 @@ end
 -- recolours the theme from hex strings (with or without #); unknown keys and bad hex are skipped
 function Library._applyTheme(self: Library, accent: any, colors: any)
 	if type(colors) == "table" then
+		local changes = {}
 		for key, hex in colors do
 			local valid, color = pcall(Color3.fromHex, hex)
 			if valid and typeof(THEME[key]) == "Color3" then
-				self:SetThemeColor(key, color)
+				changes[key] = color
 			end
 		end
+		self:SetThemeColors(changes)
 	end
 	if type(accent) == "string" then
 		local valid, color = pcall(Color3.fromHex, accent)
@@ -1358,9 +1502,89 @@ local THEME_GROUPS = {
 	} },
 }
 
+-- preset themes. each is a small palette spread over every theme colour: the default theme's greys
+-- are read as a ramp from darkest to brightest, and each grey takes the palette's colour at that
+-- point. stops: wells, body, raised, dim text, text, bright text; then the accent
+local THEME_RAMP = { 12, 20, 33, 110, 170, 240 }
+local THEME_PRESETS: { { any } } = {
+	{ "default" },
+	{ "light", { "d6d7dc", "e9eaee", "fbfbfc", "8e9099", "4f515a", "17181c" }, "3d6df2" },
+	{ "catppuccin", { "11111b", "1e1e2e", "313244", "6c7086", "a6adc8", "cdd6f4" }, "cba6f7" },
+	{ "dracula", { "191a21", "282a36", "44475a", "6272a4", "b4b6c8", "f8f8f2" }, "bd93f9" },
+	{ "nord", { "242933", "2e3440", "3b4252", "616e88", "d8dee9", "eceff4" }, "88c0d0" },
+	{ "gruvbox", { "1d2021", "282828", "3c3836", "7c6f64", "bdae93", "ebdbb2" }, "fabd2f" },
+	{ "tokyo night", { "16161e", "1a1b26", "292e42", "565f89", "a9b1d6", "c0caf5" }, "7aa2f7" },
+	{ "rose pine", { "111019", "191724", "26233a", "6e6a86", "908caa", "e0def4" }, "ebbcba" },
+	{ "everforest", { "1e2326", "2d353b", "3d484d", "7a8478", "9da9a0", "d3c6aa" }, "a7c080" },
+	{ "monokai", { "1e1f1c", "272822", "3e3d32", "75715e", "a59f85", "f8f8f2" }, "a6e22e" },
+}
+
+-- a palette's colour at a default grey's brightness (0-255)
+local function rampColor(stops: { Color3 }, shade: number): Color3
+	if shade <= THEME_RAMP[1] then
+		return stops[1]
+	end
+	for index = 2, #THEME_RAMP do
+		local high = THEME_RAMP[index]
+		if shade <= high then
+			local low = THEME_RAMP[index - 1]
+			return stops[index - 1]:Lerp(stops[index], (shade - low) / (high - low))
+		end
+	end
+	return stops[#stops]
+end
+
+function Library.ApplyThemePreset(self: Library, name: string)
+	local preset
+	for _, entry in THEME_PRESETS do
+		if entry[1] == name then
+			preset = entry
+		end
+	end
+	if not preset then
+		return
+	end
+	local accent: Color3 = DEFAULT_THEME.CheckboxFillTop
+	local stops = {}
+	if preset[2] then
+		for _, hex in preset[2] do
+			table.insert(stops, Color3.fromHex(hex))
+		end
+		accent = Color3.fromHex(preset[3])
+	end
+	local changes = {}
+	for key, value in DEFAULT_THEME do
+		if typeof(value) == "Color3" then
+			-- only the greys follow the palette; glare, shadow and the picker cursor stay
+			local grey = math.abs(value.R - value.G) < 0.01 and math.abs(value.G - value.B) < 0.01 and value.R > 0.01 and value.R < 0.99
+			changes[key] = if preset[2] and grey then rampColor(stops, value.R * 255) else value
+		end
+	end
+	self:SetThemeColors(changes)
+	self:SetAccent(accent)
+	if self._accentPicker then
+		self._accentPicker:Set(accent, nil, true)
+	end
+end
+
 function Library._buildTheming(self: Library, theming: any)
 	local presets = theming:AddGroupbox("theme", "left")
 	presets._noSave = true
+	local presetNames = {}
+	for _, entry in THEME_PRESETS do
+		table.insert(presetNames, entry[1])
+	end
+	local presetChosen = false
+	presets:AddDropdown("preset", { Values = presetNames, Default = "default" }, function(name)
+		-- the dropdown's first call is its default: the theme is already that
+		if not presetChosen then
+			presetChosen = true
+			if name == "default" then
+				return
+			end
+		end
+		self:ApplyThemePreset(name)
+	end)
 	self._accentPicker = presets:AddColorPicker("accent", { Default = self.Accent }, function(color)
 		self:SetAccent(color)
 	end)
@@ -1390,13 +1614,7 @@ function Library._buildTheming(self: Library, theming: any)
 		{
 			Text = "reset",
 			Callback = function()
-				for key, value in DEFAULT_THEME do
-					if typeof(value) == "Color3" then
-						self:SetThemeColor(key, value)
-					end
-				end
-				self:SetAccent(DEFAULT_THEME.CheckboxFillTop)
-				self._accentPicker:Set(DEFAULT_THEME.CheckboxFillTop, nil, true)
+				self:ApplyThemePreset("default")
 			end,
 		},
 	})
