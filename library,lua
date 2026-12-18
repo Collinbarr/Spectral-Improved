@@ -3575,6 +3575,8 @@ end
 
 -- a keybind row: label on the left, a small raised key box on the right. click the box, then press
 -- a key (or right / middle mouse) to bind it; escape cancels and backspace clears
+local KEYBIND_MODES = { "hold", "toggle", "always" }
+
 function Groupbox.AddKeybind(self: Groupbox, text: string, options: KeybindOptions?, callback: ((boolean) -> ())?): Keybind
 	local window = self.Window
 	local row = create("Frame", {
@@ -3624,10 +3626,64 @@ function Groupbox.AddKeybind(self: Groupbox, text: string, options: KeybindOptio
 	}, Keybind)
 	label.Text = keyName(keybind.Key)
 	fit()
+
+	-- right-click menu: how the key works. the current mode is lit in the accent
+	local menu, menuContent = newPopup(window, `{text} mode`, CONTEXT_WIDTH, 4, 4)
+	raisePopup(menu)
+	local modeLabels: { [string]: TextLabel } = {}
+	local function paintModes()
+		for mode, modeLabel in modeLabels do
+			modeLabel.TextColor3 = if mode == keybind.Mode then window.Accent else THEME.ButtonText
+		end
+	end
+	for order, mode in KEYBIND_MODES do
+		local button = newButton(window, menuContent, mode, function()
+			keybind:SetMode(mode)
+			window:_closePopup(menu)
+		end)
+		button.LayoutOrder = order
+		modeLabels[mode] = button:FindFirstChild("Label") :: TextLabel
+	end
+	keybind._paintModes = paintModes
+	paintModes()
+	window:_onAccent(paintModes)
+	window:_track(box.InputBegan:Connect(function(input: InputObject)
+		if input.UserInputType ~= Enum.UserInputType.MouseButton2 or window:_blocked(box) then
+			return
+		end
+		if window:_isOpen(menu) then
+			window:_closePopup(menu)
+		else
+			window:_openPopup(menu, box, window:_mouse())
+		end
+	end))
+	window:_track(UserInputService.InputBegan:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseButton2 and window:_isOpen(menu) and not window:_mouseOver(menu) and not window:_mouseOver(box) then
+			window:_closePopup(menu)
+		end
+	end))
+
 	table.insert(window._keybinds, keybind)
 	window:_refreshKeybinds()
 	registerControl(window, self, "keybind", keybind, text)
+	if keybind.Mode == "always" then
+		keybind:SetActive(true)
+	end
 	return keybind
+end
+
+-- "hold": on while held; "toggle": flips on each press; "always": on, whatever the key does
+function Keybind.SetMode(self: Keybind, mode: string)
+	self.Mode = mode
+	if self._paintModes then
+		self._paintModes()
+	end
+	if mode == "always" then
+		self:SetActive(true)
+	elseif mode == "hold" then
+		self:SetActive(false)
+	end
+	self._window:_refreshKeybinds()
 end
 
 function Keybind._startBinding(self: Keybind)
@@ -3690,7 +3746,7 @@ function Library._listenKeybinds(self: Library)
 			return
 		end
 		for _, keybind in self._keybinds do
-			if matches(keybind.Key, input) then
+			if keybind.Mode ~= "always" and matches(keybind.Key, input) then
 				if keybind.Mode == "hold" then
 					keybind:SetActive(true)
 				else
@@ -4679,7 +4735,7 @@ local function applyControl(control: Control, value: any)
 			local name, mode = value:match("^(.-):(%a+)$")
 			if name then
 				if mode == "hold" or mode == "toggle" or mode == "always" then
-					object.Mode = mode
+					object:SetMode(mode)
 				end
 				object:SetKey(if name == "none" then nil else keyFromName(name))
 			end
